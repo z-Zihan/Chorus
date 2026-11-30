@@ -33,7 +33,7 @@ impl NodeSidecar {
         server_path: &Path,
         server_log_path: &Path,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let (mut events, child) = app
+        let (events, child) = app
             .shell()
             .sidecar("chorus-node")?
             .env("NODE_ENV", "production")
@@ -42,6 +42,15 @@ impl NodeSidecar {
             .arg(server_path)
             .spawn()?;
         tracing::info!(pid = child.pid(), path = %server_path.display(), "server sidecar spawned");
+        Ok(Self::from_spawned(events, child))
+    }
+
+    // Takes ownership of an already-spawned child and monitors its events. Split from `spawn`
+    // so tests can drive the lifecycle with a plain shell command instead of the bundled sidecar.
+    fn from_spawned(
+        mut events: tauri::async_runtime::Receiver<CommandEvent>,
+        child: CommandChild,
+    ) -> Self {
         let shared_child = Arc::new(Mutex::new(Some(child)));
         let monitor_child = Arc::clone(&shared_child);
         tauri::async_runtime::spawn(async move {
@@ -67,9 +76,9 @@ impl NodeSidecar {
                 }
             }
         });
-        Ok(NodeSidecar {
+        NodeSidecar {
             child: shared_child,
-        })
+        }
     }
 
     pub fn kill(&self) {
@@ -121,9 +130,15 @@ fn desktop_log_files(log_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
+const DESKTOP_LOG_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
 fn remove_expired_desktop_logs(log_dir: &Path) {
-    let cutoff = SystemTime::now()
-        .checked_sub(Duration::from_secs(7 * 24 * 60 * 60))
+    remove_desktop_logs_older_than(log_dir, SystemTime::now());
+}
+
+fn remove_desktop_logs_older_than(log_dir: &Path, now: SystemTime) {
+    let cutoff = now
+        .checked_sub(DESKTOP_LOG_RETENTION)
         .unwrap_or(SystemTime::UNIX_EPOCH);
     for path in desktop_log_files(log_dir) {
         let is_expired = path
@@ -145,8 +160,15 @@ fn get_desktop_logs(
         .path()
         .app_log_dir()
         .map_err(|error| error.to_string())?;
+    read_desktop_logs(&log_dir, limit)
+}
+
+fn read_desktop_logs(
+    log_dir: &Path,
+    limit: Option<usize>,
+) -> Result<Vec<serde_json::Value>, String> {
     let mut records = Vec::new();
-    for path in desktop_log_files(&log_dir) {
+    for path in desktop_log_files(log_dir) {
         let content = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
         for line in content.lines() {
             if let Ok(record) = serde_json::from_str::<serde_json::Value>(line) {
@@ -280,3 +302,7 @@ pub fn run() {
             }
         });
 }
+
+#[cfg(test)]
+#[path = "lib_tests.rs"]
+mod tests;
