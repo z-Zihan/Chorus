@@ -1,0 +1,372 @@
+use super::*;
+use std::fs::File;
+use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+// Unique per-test scratch directory under the system temp dir, removed on drop.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "chorus-tauri-test-{}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed),
+            name
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        TempDir(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn file(&self, name: &str, content: &str, modified: SystemTime) -> PathBuf {
+        let path = self.0.join(name);
+        let mut file = File::create(&path).unwrap();
+        file.write_all(content.as_bytes()).unwrap();
+        file.set_modified(modified).unwrap();
+        path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn at(secs: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
+}
+
+fn file_names(paths: &[PathBuf]) -> Vec<String> {
+    paths
+        .iter()
+        .map(|path| path.file_name().unwrap().to_str().unwrap().to_string())
+        .collect()
+}
+
+// --- static commands ---
+
+#[test]
+fn server_and_ws_urls_point_at_local_server_port() {
+    // No env override exists today; both URLs are fixed to the bundled server's port.
+    assert_eq!(get_server_url(), "http://localhost:3210");
+    assert_eq!(get_ws_url(), "ws://localhost:3210");
+    assert!(is_tauri_env());
+}
+
+// --- desktop_log_files ---
+
+#[test]
+fn log_files_empty_dir_yields_nothing() {
+    let dir = TempDir::new("empty");
+    assert!(desktop_log_files(dir.path()).is_empty());
+}
+
+#[test]
+fn log_files_missing_dir_yields_nothing() {
+    let dir = TempDir::new("missing");
+    assert!(desktop_log_files(&dir.path().join("does-not-exist")).is_empty());
+}
+
+#[test]
+fn log_files_only_match_chorus_log_prefix() {
+    let dir = TempDir::new("filter");
+    let now = SystemTime::now();
+    dir.file("chorus.log", "", now);
+    dir.file("chorus.log.2026-12-01", "", now);
+    dir.file("server.log", "", now);
+    dir.file("other-chorus.log", "", now);
+    dir.file("Chorus.log", "", now);
+    dir.file("chorus.txt", "", now);
+
+    let mut names = file_names(&desktop_log_files(dir.path()));
+    names.sort();
+    assert_eq!(names, ["chorus.log", "chorus.log.2026-12-01"]);
+}
+
+#[test]
+fn log_files_sorted_oldest_modified_first_not_by_name() {
+    let dir = TempDir::new("order");
+    dir.file("chorus.log.a", "", at(3_000));
+    dir.file("chorus.log.b", "", at(1_000));
+    dir.file("chorus.log.c", "", at(2_000));
+
+    assert_eq!(
+        file_names(&desktop_log_files(dir.path())),
+        ["chorus.log.b", "chorus.log.c", "chorus.log.a"]
+    );
+}
+
+// --- remove_desktop_logs_older_than ---
+
+#[test]
+fn retention_keeps_logs_younger_than_seven_days() {
+    let dir = TempDir::new("keep");
+    let now = at(10_000_000);
+    let fresh = dir.file("chorus.log.fresh", "", now - Duration::from_secs(60));
+    let six_days = dir.file(
+        "chorus.log.six-days",
+        "",
+        now - Duration::from_secs(6 * 24 * 60 * 60),
+    );
+
+    remove_desktop_logs_older_than(dir.path(), now);
+
+    assert!(fresh.exists());
+    assert!(six_days.exists());
+}
+
+#[test]
+fn retention_deletes_logs_older_than_seven_days() {
+    let dir = TempDir::new("delete");
+    let now = at(10_000_000);
+    let old = dir.file(
+        "chorus.log.old",
+        "",
+        now - Duration::from_secs(8 * 24 * 60 * 60),
+    );
+    let fresh = dir.file("chorus.log.fresh", "", now);
+
+    remove_desktop_logs_older_than(dir.path(), now);
+
+    assert!(!old.exists());
+    assert!(fresh.exists());
+}
+
+#[test]
+fn retention_cutoff_is_exclusive() {
+    let dir = TempDir::new("boundary");
+    let modified = at(10_000_000);
+    let path = dir.file("chorus.log", "", modified);
+
+    // Exactly seven days old: `modified < cutoff` is false, so it is kept.
+    remove_desktop_logs_older_than(dir.path(), modified + DESKTOP_LOG_RETENTION);
+    assert!(path.exists());
+
+    // One second past the window: deleted.
+    remove_desktop_logs_older_than(
+        dir.path(),
+        modified + DESKTOP_LOG_RETENTION + Duration::from_secs(1),
+    );
+    assert!(!path.exists());
+}
+
+#[test]
+fn retention_never_touches_non_chorus_logs() {
+    let dir = TempDir::new("foreign");
+    let now = at(10_000_000);
+    let ancient = now - Duration::from_secs(365 * 24 * 60 * 60);
+    let server_log = dir.file("server.log", "", ancient);
+    let other = dir.file("notes.txt", "", ancient);
+
+    remove_desktop_logs_older_than(dir.path(), now);
+
+    assert!(server_log.exists());
+    assert!(other.exists());
+}
+
+#[test]
+fn retention_with_now_before_retention_window_keeps_everything() {
+    // `checked_sub` underflow falls back to UNIX_EPOCH; nothing can be older than that.
+    let dir = TempDir::new("underflow");
+    let path = dir.file("chorus.log", "", SystemTime::UNIX_EPOCH);
+
+    remove_desktop_logs_older_than(dir.path(), at(60));
+
+    assert!(path.exists());
+}
+
+#[test]
+fn remove_expired_desktop_logs_uses_wall_clock() {
+    let dir = TempDir::new("wall-clock");
+    let now = SystemTime::now();
+    let old = dir.file(
+        "chorus.log.old",
+        "",
+        now - DESKTOP_LOG_RETENTION - Duration::from_secs(60 * 60),
+    );
+    let fresh = dir.file("chorus.log", "", now);
+
+    remove_expired_desktop_logs(dir.path());
+
+    assert!(!old.exists());
+    assert!(fresh.exists());
+}
+
+// --- read_desktop_logs ---
+
+fn record_lines(range: std::ops::Range<usize>) -> String {
+    range.map(|i| format!("{{\"n\":{i}}}\n")).collect()
+}
+
+fn record_numbers(records: &[serde_json::Value]) -> Vec<u64> {
+    records.iter().map(|r| r["n"].as_u64().unwrap()).collect()
+}
+
+#[test]
+fn read_logs_concatenates_files_oldest_first_and_skips_non_json_lines() {
+    let dir = TempDir::new("read");
+    dir.file("chorus.log.new", "{\"n\":3}\n", at(2_000));
+    dir.file(
+        "chorus.log.old",
+        "{\"n\":1}\nnot json\n\n{\"n\":2}\n",
+        at(1_000),
+    );
+    dir.file("server.log", "{\"n\":99}\n", at(1_500));
+
+    let records = read_desktop_logs(dir.path(), None).unwrap();
+    assert_eq!(record_numbers(&records), [1, 2, 3]);
+}
+
+#[test]
+fn read_logs_keeps_most_recent_records_up_to_limit() {
+    let dir = TempDir::new("limit");
+    dir.file("chorus.log.old", &record_lines(0..5), at(1_000));
+    dir.file("chorus.log.new", &record_lines(5..10), at(2_000));
+
+    let records = read_desktop_logs(dir.path(), Some(3)).unwrap();
+    assert_eq!(record_numbers(&records), [7, 8, 9]);
+
+    let records = read_desktop_logs(dir.path(), Some(0)).unwrap();
+    assert!(records.is_empty());
+
+    let records = read_desktop_logs(dir.path(), Some(100)).unwrap();
+    assert_eq!(records.len(), 10);
+}
+
+#[test]
+fn read_logs_defaults_to_500_and_caps_at_2000() {
+    let dir = TempDir::new("cap");
+    dir.file("chorus.log", &record_lines(0..2_500), at(1_000));
+
+    let records = read_desktop_logs(dir.path(), None).unwrap();
+    assert_eq!(records.len(), 500);
+    assert_eq!(records[0]["n"], 2_000);
+
+    let records = read_desktop_logs(dir.path(), Some(10_000)).unwrap();
+    assert_eq!(records.len(), 2_000);
+    assert_eq!(records[0]["n"], 500);
+    assert_eq!(records[1_999]["n"], 2_499);
+}
+
+#[test]
+fn read_logs_missing_dir_is_empty_not_error() {
+    let dir = TempDir::new("read-missing");
+    let records = read_desktop_logs(&dir.path().join("nope"), None).unwrap();
+    assert!(records.is_empty());
+}
+
+// --- NodeSidecar lifecycle ---
+//
+// The bundled `chorus-node` sidecar cannot be resolved from the test binary, so these drive
+// `NodeSidecar::from_spawned` (the post-spawn half of `NodeSidecar::spawn`) with a plain
+// `sleep` child spawned through the same shell plugin on a mock Tauri app.
+
+#[cfg(unix)]
+mod sidecar {
+    use super::*;
+    use tauri::test::{mock_builder, mock_context, noop_assets, MockRuntime};
+
+    const EXIT_TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn mock_app() -> tauri::App<MockRuntime> {
+        mock_builder()
+            .plugin(tauri_plugin_shell::init())
+            .build(mock_context(noop_assets()))
+            .unwrap()
+    }
+
+    fn spawn(app: &tauri::App<MockRuntime>, program: &str, args: &[&str]) -> (NodeSidecar, u32) {
+        let (events, child) = app.shell().command(program).args(args).spawn().unwrap();
+        let pid = child.pid();
+        (NodeSidecar::from_spawned(events, child), pid)
+    }
+
+    fn is_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if condition() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        condition()
+    }
+
+    fn holds_child(sidecar: &NodeSidecar) -> bool {
+        sidecar.child.lock().unwrap().is_some()
+    }
+
+    #[test]
+    fn kill_terminates_the_child_process() {
+        let app = mock_app();
+        let (sidecar, pid) = spawn(&app, "sleep", &["30"]);
+        assert!(is_alive(pid));
+        assert!(holds_child(&sidecar));
+
+        sidecar.kill();
+
+        assert!(!holds_child(&sidecar));
+        assert!(
+            wait_until(EXIT_TIMEOUT, || !is_alive(pid)),
+            "sidecar pid {pid} still alive after kill"
+        );
+    }
+
+    #[test]
+    fn drop_kills_the_child_process() {
+        let app = mock_app();
+        let (sidecar, pid) = spawn(&app, "sleep", &["30"]);
+        assert!(is_alive(pid));
+
+        drop(sidecar);
+
+        assert!(
+            wait_until(EXIT_TIMEOUT, || !is_alive(pid)),
+            "sidecar pid {pid} still alive after drop"
+        );
+    }
+
+    #[test]
+    fn repeated_kill_is_idempotent() {
+        let app = mock_app();
+        let (sidecar, pid) = spawn(&app, "sleep", &["30"]);
+
+        sidecar.kill();
+        sidecar.kill();
+        assert!(!holds_child(&sidecar));
+        assert!(wait_until(EXIT_TIMEOUT, || !is_alive(pid)));
+
+        // Drop after explicit kills must not panic either.
+        drop(sidecar);
+    }
+
+    #[test]
+    fn child_exiting_on_its_own_clears_the_handle() {
+        let app = mock_app();
+        let (sidecar, _pid) = spawn(&app, "sh", &["-c", "exit 0"]);
+
+        assert!(
+            wait_until(EXIT_TIMEOUT, || !holds_child(&sidecar)),
+            "monitor did not clear the child after it terminated"
+        );
+
+        // Nothing left to kill; must be a no-op.
+        sidecar.kill();
+    }
+}
