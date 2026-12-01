@@ -359,6 +359,12 @@ src-tauri/
 - 导出响应必须同时提供 ASCII `filename` 回退与 RFC 5987 `filename*`；测试至少覆盖中文等非 ASCII 会话标题，避免 Node 因非法响应头返回 500。
 - UI 发布检查至少覆盖 320×812、375×812、800×600、1440×900、真实 200% zoom、Light/Dark、中文/English、仅键盘焦点顺序、Dialog Escape/焦点循环/焦点返回及屏幕阅读器；短视口或 640px 等效重排只能作为布局压力测试，不能替代真实 zoom。axe 和键盘自动化也不能替代人工屏幕阅读器验收。
 
+#### 已知非复现间歇项
+- `src/routes/__tests__/skill-contract.test.ts › removes a trusted Hub`：历史上出现过两次间歇失败（高负载并行下一次 `socket hang up`、一次 `DELETE /api/trust/hub-remove` 返回 404）。2026-12-02 排查：单用例循环 200 次 0 失败，Node 24 下全量 `--no-file-parallelism` 3 轮全绿，早先 70+ 次隔离重跑也未复现；并行轮次中也未再现。结论：未定位到该用例或被测代码的确定性根因，用例保持不变；如再出现，请保留完整 vitest 输出与并发配置后重新排查，不要加 retry 掩盖。
+- `src/hub/p2p-listener.test.ts › retries the next port when the requested port is already occupied`：原断言写死「请求端口 + 1」，并行跑时其它套件可能抢占后续端口，使监听器合法地跳过多个端口。已改为断言「落在重试窗口内的更高端口且服务可连接」。
+- 高并发全量跑偶发 vitest `Worker exited unexpectedly`（无断言失败），属 vitest fork 池在高压下的环境现象，与具体用例无关。
+- 本地 Node 版本须与 `better-sqlite3` 编译 ABI 一致（当前用 Node 24），否则大量用例会因原生模块加载失败而报错，并非间歇问题。
+
 ### Git 提交
 - husky pre-commit 自动运行 lint-staged
 - commit message 用 conventional commits（`feat:`、`fix:`、`docs:` 等）

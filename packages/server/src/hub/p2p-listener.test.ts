@@ -141,12 +141,23 @@ describe("P2PListener.start", () => {
   });
 
   it("retries the next port when the requested port is already occupied", async () => {
-    const port = await freePort();
-    const occupying = createServer();
-    await new Promise<void>((resolve, reject) => {
-      occupying.once("error", reject);
-      occupying.listen(port, resolve);
-    });
+    // Occupy the requested port by binding port 0 and keeping it, instead of
+    // freePort() + listen(port), which races other suites for the released port.
+    // Stay clear of 65535 so the retry window (MAX_PORT_ATTEMPTS = 5 in
+    // p2p-listener.ts) always has room above the occupied port.
+    let occupying = createServer();
+    let port = 0;
+    for (;;) {
+      await new Promise<void>((resolve, reject) => {
+        occupying.once("error", reject);
+        occupying.listen(0, resolve);
+      });
+      const address = occupying.address();
+      port = address && typeof address === "object" ? address.port : 0;
+      if (port > 0 && port <= 65_535 - 5) break;
+      await new Promise<void>((resolve) => occupying.close(() => resolve()));
+      occupying = createServer();
+    }
 
     try {
       const key = await generateHubKeypair();
@@ -154,8 +165,18 @@ describe("P2PListener.start", () => {
 
       const bound = await listener.start(port, makeFakeIdentity(key));
 
-      expect(bound).toBe(port + 1);
-      expect(listener.listeningPort).toBe(port + 1);
+      // Under parallel test runs other suites may grab port + 1 (or more) in the
+      // meantime, so the listener can legitimately skip several ports. Assert it
+      // moved past the occupied port within the retry window and actually serves.
+      expect(bound).toBeGreaterThan(port);
+      expect(bound).toBeLessThan(port + 5);
+      expect(listener.listeningPort).toBe(bound);
+      const probe = new WebSocket(`ws://127.0.0.1:${bound}`);
+      await new Promise<void>((resolve, reject) => {
+        probe.once("open", resolve);
+        probe.once("error", reject);
+      });
+      probe.close();
     } finally {
       await new Promise<void>((resolve) => occupying.close(() => resolve()));
     }
