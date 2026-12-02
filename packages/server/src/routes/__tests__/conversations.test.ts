@@ -8,6 +8,12 @@ describe("conversation routes", () => {
 
   beforeEach(async () => {
     app = await buildTestApp();
+    // Without a listening server, supertest calls listen(0) (wildcard "::") per
+    // request and then connects to 127.0.0.1:<port>. On macOS another process
+    // may still bind 127.0.0.1:<port> explicitly and receive those requests,
+    // so an unchecked PATCH can silently land elsewhere. Binding loopback
+    // explicitly makes that rival bind fail with EADDRINUSE.
+    await app.listen({ host: "127.0.0.1", port: 0 });
   });
 
   afterEach(async () => {
@@ -335,9 +341,16 @@ describe("conversation routes", () => {
         type: "group",
         agentIds: ["test-agent", "second-agent"],
       });
-    await request(app.server)
+    expect(created.status).toBe(201);
+    const updated = await request(app.server)
       .patch(`/api/conversations/${created.body.id}/a2a-mode`)
       .send({ mode: "off" });
+    expect(updated.status).toBe(200);
+    expect(updated.body).toEqual({ mode: "off" });
+    const persisted = await request(app.server).get(
+      `/api/conversations/${created.body.id}/a2a-mode`,
+    );
+    expect(persisted.body).toEqual({ mode: "off" });
 
     const response = await request(app.server)
       .post(`/api/conversations/${created.body.id}/messages`)
