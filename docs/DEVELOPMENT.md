@@ -362,6 +362,7 @@ src-tauri/
 #### 已知非复现间歇项
 - `src/routes/__tests__/skill-contract.test.ts › removes a trusted Hub`：历史上出现过两次间歇失败（高负载并行下一次 `socket hang up`、一次 `DELETE /api/trust/hub-remove` 返回 404）。2026-12-02 排查：单用例循环 200 次 0 失败，Node 24 下全量 `--no-file-parallelism` 3 轮全绿，早先 70+ 次隔离重跑也未复现；并行轮次中也未再现。结论：未定位到该用例或被测代码的确定性根因，用例保持不变；如再出现，请保留完整 vitest 输出与并发配置后重新排查，不要加 retry 掩盖。
 - `src/hub/p2p-listener.test.ts › retries the next port when the requested port is already occupied`：原断言写死「请求端口 + 1」，并行跑时其它套件可能抢占后续端口，使监听器合法地跳过多个端口。已改为断言「落在重试窗口内的更高端口且服务可连接」。
+- 回环劫持类（macOS 上另一进程显式绑 `127.0.0.1:<port>`，抢走本应到达通配监听的回环连接，表现为探针 `ECONNRESET` 或请求落到别处）：已在生产与测试两侧加固。生产侧 `P2PListener` 绑定后向 `127.0.0.1:<port>` 自连，确认由本监听器接受，否则按端口占用跳到下一个端口（计入 `MAX_PORT_ATTEMPTS`）；测试侧用 `listen(0)` 占位、显式绑 `127.0.0.1`（#49/#50），并新增劫持场景用例。
 - 高并发全量跑偶发 vitest `Worker exited unexpectedly`（无断言失败），属 vitest fork 池在高压下的环境现象，与具体用例无关。
 - 本地 Node 版本须与 `better-sqlite3` 编译 ABI 一致（当前用 Node 24），否则大量用例会因原生模块加载失败而报错，并非间歇问题。
 
