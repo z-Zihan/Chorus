@@ -1,4 +1,4 @@
-import { createServer } from "node:net";
+import { createServer, type Server } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import type { HubEnvelope, P2PDiscoveredHub } from "@chorus/shared";
 import WebSocket from "ws";
@@ -52,6 +52,40 @@ function freePort(): Promise<number> {
       });
     });
   });
+}
+
+/**
+ * Occupy an OS-assigned port and keep it bound (no freePort() + listen TOCTOU
+ * race with other suites). Stays clear of 65535 so the retry window
+ * (MAX_PORT_ATTEMPTS = 5 in p2p-listener.ts) always has room above it.
+ */
+async function occupyPort(host?: string): Promise<{ server: Server; port: number }> {
+  for (;;) {
+    const server = createServer((socket) => socket.end());
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      if (host) server.listen(0, host, resolve);
+      else server.listen(0, resolve);
+    });
+    const address = server.address();
+    const port = address && typeof address === "object" ? address.port : 0;
+    if (port > 0 && port <= 65_535 - 5) return { server, port };
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
+/** Proves the P2PListener itself answers on 127.0.0.1:port (not some other server). */
+async function expectP2PListenerOnLoopback(port: number): Promise<void> {
+  const probe = new WebSocket(`ws://127.0.0.1:${port}`);
+  const closeEvent = await new Promise<{ code: number; reason: string }>((resolve, reject) => {
+    probe.on("open", () => {
+      probe.send(JSON.stringify({ type: "p2p_register", hubId: "probe-hub", nonce: "probe" }));
+    });
+    probe.on("close", (code, reason) => resolve({ code, reason: reason.toString() }));
+    probe.on("error", reject);
+  });
+  expect(closeEvent.code).toBe(1008);
+  expect(closeEvent.reason).toContain("not discovered");
 }
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
@@ -141,23 +175,7 @@ describe("P2PListener.start", () => {
   });
 
   it("retries the next port when the requested port is already occupied", async () => {
-    // Occupy the requested port by binding port 0 and keeping it, instead of
-    // freePort() + listen(port), which races other suites for the released port.
-    // Stay clear of 65535 so the retry window (MAX_PORT_ATTEMPTS = 5 in
-    // p2p-listener.ts) always has room above the occupied port.
-    let occupying = createServer();
-    let port = 0;
-    for (;;) {
-      await new Promise<void>((resolve, reject) => {
-        occupying.once("error", reject);
-        occupying.listen(0, resolve);
-      });
-      const address = occupying.address();
-      port = address && typeof address === "object" ? address.port : 0;
-      if (port > 0 && port <= 65_535 - 5) break;
-      await new Promise<void>((resolve) => occupying.close(() => resolve()));
-      occupying = createServer();
-    }
+    const { server: occupying, port } = await occupyPort();
 
     try {
       const key = await generateHubKeypair();
@@ -179,6 +197,28 @@ describe("P2PListener.start", () => {
       probe.close();
     } finally {
       await new Promise<void>((resolve) => occupying.close(() => resolve()));
+    }
+  });
+
+  it("skips a port whose 127.0.0.1 is held by another server even when the wildcard bind succeeds", async () => {
+    // Reproduces the loopback hijack: on macOS the listener's wildcard bind on
+    // this port still succeeds, but 127.0.0.1 traffic goes to the explicit
+    // loopback bind. Other platforms reject the wildcard bind outright.
+    const { server: hijacker, port } = await occupyPort("127.0.0.1");
+
+    try {
+      const key = await generateHubKeypair();
+      const listener = track(new P2PListener());
+
+      const bound = await listener.start(port, makeFakeIdentity(key));
+
+      // Not asserting port + 1: parallel suites may hold later ports too.
+      expect(bound).toBeGreaterThan(port);
+      expect(bound).toBeLessThan(port + 5);
+      expect(listener.listeningPort).toBe(bound);
+      await expectP2PListenerOnLoopback(bound);
+    } finally {
+      await new Promise<void>((resolve) => hijacker.close(() => resolve()));
     }
   });
 });

@@ -1,3 +1,11 @@
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  STATUS_CODES,
+  type ServerResponse,
+} from "node:http";
+import { connect, type Socket } from "node:net";
 import type { HubEnvelope, P2PDiscoveredHub } from "@chorus/shared";
 import WebSocket, { type RawData, WebSocketServer } from "ws";
 import { logger } from "../utils/logger.js";
@@ -29,9 +37,11 @@ const HANDSHAKE_TIMEOUT_MS = 10_000;
 const PONG_TIMEOUT_MS = 5_000;
 const RECONNECT_DELAY_MS = 5_000;
 const MAX_PORT_ATTEMPTS = 5;
+const LOOPBACK_PROBE_TIMEOUT_MS = 1_000;
 
 export class P2PListener {
   private server?: WebSocketServer;
+  private httpServer?: Server;
   private identity?: HubIdentity;
   private readonly handshake = new P2PHandshake();
   private readonly connections = new Map<string, WebSocket>();
@@ -58,7 +68,8 @@ export class P2PListener {
       const candidatePort = port + attempt;
       if (candidatePort > 65_535) throw new Error("No valid P2P port remains to try");
       try {
-        const server = await this.listen(candidatePort);
+        const { httpServer, server } = await this.listen(candidatePort);
+        this.httpServer = httpServer;
         this.server = server;
         this.listeningPort = candidatePort;
         return candidatePort;
@@ -191,7 +202,9 @@ export class P2PListener {
     this.stopping = true;
     this.stopHealthChecks();
     const server = this.server;
+    const httpServer = this.httpServer;
     this.server = undefined;
+    this.httpServer = undefined;
     this.listeningPort = undefined;
     this.connectingPeers.clear();
     for (const timer of this.reconnectTimers.values()) clearTimeout(timer);
@@ -202,7 +215,10 @@ export class P2PListener {
     this.discoveredPeers.clear();
     this.peerPublicKeys.clear();
     if (!server) return;
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await Promise.all([
+      new Promise<void>((resolve) => server.close(() => resolve())),
+      httpServer ? closeHttpServer(httpServer) : Promise.resolve(),
+    ]);
   }
 
   private acceptConnection(socket: WebSocket): void {
@@ -357,22 +373,30 @@ export class P2PListener {
     this.scheduleReconnect(hubId);
   }
 
-  private listen(port: number): Promise<WebSocketServer> {
-    return new Promise((resolve, reject) => {
-      const server = new WebSocketServer({ port });
-      const onListening = () => {
-        server.off("error", onError);
-        server.on("connection", (socket) => this.acceptConnection(socket));
-        server.on("error", (error) => logger.warn({ err: error }, "P2P WebSocket server error"));
-        resolve(server);
-      };
-      const onError = (error: Error) => {
-        server.off("listening", onListening);
-        reject(error);
-      };
-      server.once("listening", onListening);
-      server.once("error", onError);
+  /**
+   * Binds the wildcard address, then proves 127.0.0.1:<port> really reaches this
+   * server. On macOS another process may hold an explicit 127.0.0.1 bind on the
+   * same port, which wins loopback traffic without making our wildcard bind fail.
+   */
+  private async listen(port: number): Promise<{ httpServer: Server; server: WebSocketServer }> {
+    const httpServer = createServer(rejectPlainHttp);
+    await new Promise<void>((resolve, reject) => {
+      httpServer.once("error", reject);
+      httpServer.listen(port, () => {
+        httpServer.off("error", reject);
+        resolve();
+      });
     });
+    try {
+      await verifyLoopbackReachable(httpServer, port);
+    } catch (error) {
+      await closeHttpServer(httpServer);
+      throw error;
+    }
+    const server = new WebSocketServer({ server: httpServer });
+    server.on("connection", (socket) => this.acceptConnection(socket));
+    server.on("error", (error) => logger.warn({ err: error }, "P2P WebSocket server error"));
+    return { httpServer, server };
   }
 
   private scheduleReconnect(hubId: string): void {
@@ -459,6 +483,69 @@ function parseMessage(data: RawData): P2PMessage | null {
 function webSocketUrl(host: string, port: number): string {
   const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
   return `ws://${formattedHost}:${port}`;
+}
+
+/** Same 426 reply `ws` sends to plain HTTP requests when it owns the HTTP server. */
+function rejectPlainHttp(_req: IncomingMessage, res: ServerResponse): void {
+  const body = STATUS_CODES[426] ?? "Upgrade Required";
+  res.writeHead(426, { "Content-Length": body.length, "Content-Type": "text/plain" });
+  res.end(body);
+}
+
+/**
+ * Connects to 127.0.0.1:<port> and waits until `server` accepts that exact
+ * socket (matched by the probe's local port). A refused, reset, closed, or
+ * unanswered probe means another process owns loopback on this port, which is
+ * reported as EADDRINUSE so the caller moves on to the next port.
+ */
+function verifyLoopbackReachable(server: Server, port: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let probeLocalPort: number | undefined;
+    const accepted = new Map<number, Socket>();
+    const probe = connect({ host: "127.0.0.1", port });
+    const finish = (reason?: string) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      server.off("connection", onConnection);
+      probe.destroy();
+      if (probeLocalPort !== undefined) accepted.get(probeLocalPort)?.destroy();
+      if (reason === undefined) resolve();
+      else reject(loopbackInUse(port, reason));
+    };
+    const settleIfAccepted = () => {
+      if (probeLocalPort !== undefined && accepted.has(probeLocalPort)) finish();
+    };
+    const onConnection = (socket: Socket) => {
+      if (socket.remotePort === undefined) return;
+      accepted.set(socket.remotePort, socket);
+      settleIfAccepted();
+    };
+    const timer = setTimeout(
+      () => finish("loopback probe was not accepted by this listener"),
+      LOOPBACK_PROBE_TIMEOUT_MS,
+    );
+    timer.unref();
+    server.on("connection", onConnection);
+    probe.once("connect", () => {
+      probeLocalPort = probe.localPort;
+      settleIfAccepted();
+    });
+    probe.once("error", (error) => finish(error.message));
+    probe.once("close", () => finish("loopback probe closed before this listener accepted it"));
+  });
+}
+
+function loopbackInUse(port: number, reason: string): Error {
+  return Object.assign(
+    new Error(`P2P port ${port} is in use on 127.0.0.1 by another listener (${reason})`),
+    { code: "EADDRINUSE" },
+  );
+}
+
+function closeHttpServer(server: Server): Promise<void> {
+  return new Promise((resolve) => server.close(() => resolve()));
 }
 
 function isAddressInUse(error: unknown): boolean {
