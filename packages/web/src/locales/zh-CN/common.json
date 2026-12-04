@@ -33,7 +33,7 @@
     "ready": "可用"
   },
   "hub": {
-    "connectionStatus": "Hub 连接状态",
+    "connectionStatus": "Hub 连接状态：{{state}}，{{peers}}",
     "connected": "已连接",
     "disconnected": "未连接",
     "connecting": "连接中",
