@@ -13,21 +13,21 @@
   "dependencies": {
     "@chorus/shared": "workspace:*",
     "@fastify/cors": "^10.1.0",
-    "@fastify/websocket": "^11.0.2",
+    "@fastify/websocket": "^11.3.8",
     "better-sqlite3": "^11.10.0",
     "drizzle-orm": "^0.36.4",
-    "fastify": "^5.4.0",
+    "fastify": "^5.12.8",
     "nanoid": "^3.3.16",
     "pino": "^10.3.1"
   },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^22.15.30",
+    "@types/ws": "^8.18.2",
     "tsup": "^8.5.0",
     "tsx": "^4.20.3",
     "typescript": "^5.8.3",
     "vitest": "^4.1.10",
-    "ws": "^8.18.3",
-    "@types/ws": "^8.18.1"
+    "ws": "^8.23.1"
   }
 }
