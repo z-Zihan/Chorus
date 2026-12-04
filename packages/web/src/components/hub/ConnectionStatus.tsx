@@ -26,7 +26,10 @@ export function ConnectionStatus() {
         <TooltipTrigger asChild>
           <button
             type="button"
-            aria-label={t("hub.connectionStatus")}
+            aria-label={t("hub.connectionStatus", {
+              state: t(`hub.${connectionState}`),
+              peers: t("hub.p2pPeers", { count: p2pPeerCount }),
+            })}
             className="mr-2 flex h-11 items-center gap-2 rounded-md px-2 text-xs text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] md:h-8"
           >
             <span className="relative">

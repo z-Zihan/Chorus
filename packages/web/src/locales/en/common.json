@@ -33,7 +33,7 @@
     "ready": "Ready"
   },
   "hub": {
-    "connectionStatus": "Hub connection status",
+    "connectionStatus": "Hub connection status: {{state}}, {{peers}}",
     "connected": "Connected",
     "disconnected": "Disconnected",
     "connecting": "Connecting",
