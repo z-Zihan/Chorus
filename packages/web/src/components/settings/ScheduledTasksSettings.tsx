@@ -322,14 +322,18 @@ export function ScheduledTasksSettings() {
                     </p>
                     <p className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] leading-4 text-[var(--text-muted)]">
                       <span>
-                        {t("settings:scheduler.nextRun")}:{" "}
-                        {task.enabled && task.nextRunAt
-                          ? formatTaskTime(task.nextRunAt)
-                          : t("settings:scheduler.notScheduled")}
+                        {t("settings:scheduler.nextRun", {
+                          time:
+                            task.enabled && task.nextRunAt
+                              ? formatTaskTime(task.nextRunAt)
+                              : t("settings:scheduler.notScheduled"),
+                        })}
                       </span>
                       {task.lastRunAt && (
                         <span>
-                          {t("settings:scheduler.lastRun")}: {formatTaskTime(task.lastRunAt)}
+                          {t("settings:scheduler.lastRun", {
+                            time: formatTaskTime(task.lastRunAt),
+                          })}
                           {task.lastResult === "error"
                             ? ` · ${t("settings:scheduler.lastRunError")}`
                             : ""}
