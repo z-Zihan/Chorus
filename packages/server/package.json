@@ -17,7 +17,7 @@
   "dependencies": {
     "@chorus/shared": "workspace:*",
     "@fastify/cors": "^10.1.0",
-    "@fastify/static": "^8.2.0",
+    "@fastify/static": "^11.0.0",
     "@fastify/websocket": "^11.3.8",
     "better-sqlite3": "^11.10.0",
     "bonjour-service": "^1.4.4",
