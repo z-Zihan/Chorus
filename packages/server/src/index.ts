@@ -1,7 +1,7 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import type { P2PDiscoveredHub, HubConfig } from "@chorus/shared";
-import Fastify from "fastify";
+import Fastify, { LogController } from "fastify";
 import type { FastifyBaseLogger } from "fastify";
 import cors from "@fastify/cors";
 import staticPlugin from "@fastify/static";
@@ -190,7 +190,7 @@ async function main(): Promise<void> {
 
   const app = Fastify({
     loggerInstance: logger as FastifyBaseLogger,
-    disableRequestLogging: true,
+    logController: new LogController({ disableRequestLogging: true }),
   });
 
   app.addHook("onRequest", async (request) => {
