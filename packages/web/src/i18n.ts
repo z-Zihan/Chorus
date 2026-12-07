@@ -14,7 +14,7 @@ import zhSidebar from "./locales/zh-CN/sidebar.json";
 export const LANGUAGE_STORAGE_KEY = "chorus-lang";
 export type AppLanguage = "zh-CN" | "en";
 
-function normalizeLanguage(language?: string | null): AppLanguage | null {
+export function normalizeLanguage(language?: string | null): AppLanguage | null {
   if (!language) return null;
   const normalized = language.toLowerCase();
   if (normalized.startsWith("zh")) return "zh-CN";
