@@ -1,6 +1,7 @@
 export * from "./agent";
 export * from "./api";
 export * from "./cli";
+export * from "./collaboration";
 export * from "./config";
 export * from "./conversation";
 export * from "./events";

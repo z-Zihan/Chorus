@@ -1,5 +1,11 @@
 import { create } from "zustand";
-import type { ClientEvent, Conversation, ConversationType, Message } from "@chorus/shared";
+import type {
+  ClientEvent,
+  CollaborationStatus,
+  Conversation,
+  ConversationType,
+  Message,
+} from "@chorus/shared";
 import { api, registerConversationNotFoundHandler } from "@/services/api";
 import { useAgentStore } from "@/store/agentStore";
 import { StreamManager } from "@/store/streamManager";
@@ -55,6 +61,10 @@ interface ChatState {
   streamingMessageId: string | null;
   a2aThreads: Record<string, A2AThreadState>;
   a2aConfirmations: A2AConfirmation[];
+  /** Latest collaboration snapshot of the open conversation (null = unknown/none). */
+  collaborationStatus: CollaborationStatus | null;
+  /** Local clock when `collaborationStatus` arrived; anchors the ticking elapsed time. */
+  collaborationReceivedAt: number;
   webSocketSend: WebSocketSend | null;
   pendingConversationActions: Record<string, ConversationMutation>;
 
@@ -81,6 +91,10 @@ interface ChatState {
   cancelA2AThread: (threadId: string) => void;
   requestA2AConfirmation: (confirmation: A2AConfirmation) => void;
   dismissA2AConfirmation: (threadId: string) => void;
+  /** Apply a pushed `a2a_run_update` snapshot; ignored for other conversations. */
+  applyCollaborationStatus: (status: CollaborationStatus) => void;
+  /** Initial snapshot when a conversation opens; a newer pushed update wins. */
+  fetchCollaborationStatus: (conversationId: string) => Promise<void>;
   setWebSocketSend: (send: WebSocketSend | null) => void;
   createConversation: (
     title?: string,
@@ -107,8 +121,20 @@ function sortConversations(items: Conversation[]): Conversation[] {
   );
 }
 
+function isCollaborationStatus(value: unknown): value is CollaborationStatus {
+  if (!value || typeof value !== "object") return false;
+  const status = value as Partial<CollaborationStatus>;
+  return (
+    typeof status.conversationId === "string" &&
+    typeof status.active === "boolean" &&
+    Array.isArray(status.runs)
+  );
+}
+
 export const useChatStore = create<ChatState>((set, get) => {
   let messagesRequestId = 0;
+  /** Bumped on every applied/cleared snapshot so a slow initial fetch cannot overwrite a push. */
+  let collaborationVersion = 0;
   const streamManager = new StreamManager(get, set);
   const beginConversationAction = (id: string, action: ConversationMutation) => {
     if (get().pendingConversationActions[id]) return false;
@@ -136,10 +162,12 @@ export const useChatStore = create<ChatState>((set, get) => {
     streamManager.clearStreamTimer();
     streamManager.abortFallback();
     messagesRequestId += 1;
+    collaborationVersion += 1;
     return {
       messages: [],
       a2aThreads: {},
       a2aConfirmations: [],
+      collaborationStatus: null,
       messagesError: null,
       isStreaming: false,
       streamingMessageId: null,
@@ -207,6 +235,8 @@ export const useChatStore = create<ChatState>((set, get) => {
     streamingMessageId: null,
     a2aThreads: {},
     a2aConfirmations: [],
+    collaborationStatus: null,
+    collaborationReceivedAt: 0,
     webSocketSend: null,
     pendingConversationActions: {},
 
@@ -544,6 +574,25 @@ export const useChatStore = create<ChatState>((set, get) => {
       set((state) => ({
         a2aConfirmations: state.a2aConfirmations.filter((item) => item.threadId !== threadId),
       })),
+
+    applyCollaborationStatus: (status) => {
+      if (!isCollaborationStatus(status)) return;
+      if (status.conversationId !== get().currentConversationId) return;
+      collaborationVersion += 1;
+      set({ collaborationStatus: status, collaborationReceivedAt: Date.now() });
+    },
+
+    fetchCollaborationStatus: async (conversationId) => {
+      const version = collaborationVersion;
+      try {
+        const status = await api.getA2AStatus(conversationId, true);
+        if (version !== collaborationVersion) return;
+        get().applyCollaborationStatus(status);
+      } catch (error) {
+        // Best effort: the strip simply stays hidden until the next push.
+        logger.warn("Failed to load collaboration status", error);
+      }
+    },
 
     setWebSocketSend: (webSocketSend) => set({ webSocketSend }),
 

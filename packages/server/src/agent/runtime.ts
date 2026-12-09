@@ -48,6 +48,12 @@ export {
   MAX_A2A_CALL_TIMEOUT_MINUTES,
 };
 export const DEFAULT_A2A_TASK_TIMEOUT_MS = 20 * 60_000;
+/**
+ * `a2a_run_update` events are coalesced per conversation: the first change
+ * opens a window and one snapshot is pushed when it closes, so a burst (a call
+ * ending, the next round starting) becomes a single update. Run end flushes.
+ */
+export const A2A_RUN_UPDATE_THROTTLE_MS = 250;
 const A2A_MAX_ROUNDS_SETTING = "a2a.maxRounds";
 const A2A_CALL_TIMEOUT_MINUTES_SETTING = "a2a.callTimeoutMinutes";
 
@@ -77,6 +83,8 @@ export class AgentRuntime {
   >();
   private readonly collaborationRuns = new Map<string, CollaborationRun>();
   private readonly collaborationRunByMessageId = new Map<string, string>();
+  /** Pending coalesced `a2a_run_update` pushes, by conversation. */
+  private readonly collaborationUpdateTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly a2aBus: A2ABus;
   private readonly a2aPermissions: A2APermissions;
   private readonly metrics = new AdapterMetrics();
@@ -584,6 +592,7 @@ export class AgentRuntime {
       : undefined;
     if (collaborationRun && !collaborationRun.controller.signal.aborted) {
       collaborationRun.stopReason ??= "cancelled";
+      this.scheduleCollaborationUpdate(collaborationRun.conversationId);
     }
     collaborationRun?.controller.abort(
       new DOMException("Agent collaboration cancelled", "AbortError"),
@@ -769,13 +778,17 @@ export class AgentRuntime {
       timeoutNotified: false,
     };
     run.taskTimeout = setTimeout(() => {
-      if (!controller.signal.aborted) run.stopReason ??= "task_timeout";
+      if (!controller.signal.aborted) {
+        run.stopReason ??= "task_timeout";
+        this.scheduleCollaborationUpdate(run.conversationId);
+      }
       this.publishCollaborationTimeout(run);
       controller.abort(new DOMException("Agent collaboration task timed out", "TimeoutError"));
     }, taskTimeoutMs);
     run.taskTimeout.unref?.();
     this.collaborationRuns.set(run.id, run);
     this.trackCollaborationMessage(run, rootMessageId);
+    this.scheduleCollaborationUpdate(conversationId);
     return run;
   }
 
@@ -792,6 +805,7 @@ export class AgentRuntime {
     const startedAt = Date.now();
     run.calls.push({ messageId, agentId, round: run.roundsUsed, state: "running", startedAt });
     run.lastActivityAt = startedAt;
+    this.scheduleCollaborationUpdate(run.conversationId);
   }
 
   private recordCollaborationCallEnd(
@@ -804,6 +818,7 @@ export class AgentRuntime {
     call.state = state;
     call.endedAt = Date.now();
     run.lastActivityAt = call.endedAt;
+    this.scheduleCollaborationUpdate(run.conversationId);
   }
 
   private finishCollaborationRun(run: CollaborationRun): void {
@@ -811,11 +826,51 @@ export class AgentRuntime {
     if (run.taskTimeout) clearTimeout(run.taskTimeout);
     this.collaborationRuns.delete(run.id);
     for (const messageId of run.messageIds) this.collaborationRunByMessageId.delete(messageId);
+    // Always push the post-run status right away (not throttled): it is what
+    // lets clients hide the run, so it must never be lost to coalescing.
+    this.flushCollaborationUpdate(run.conversationId);
+  }
+
+  /**
+   * Coalesce a meaningful collaboration change (never stream chunks) into a
+   * single `a2a_run_update` push for the conversation.
+   */
+  private scheduleCollaborationUpdate(conversationId: string): void {
+    if (this.collaborationUpdateTimers.has(conversationId)) return;
+    const timer = setTimeout(() => {
+      this.collaborationUpdateTimers.delete(conversationId);
+      this.publishCollaborationUpdate(conversationId);
+    }, A2A_RUN_UPDATE_THROTTLE_MS);
+    timer.unref?.();
+    this.collaborationUpdateTimers.set(conversationId, timer);
+  }
+
+  private flushCollaborationUpdate(conversationId: string): void {
+    const timer = this.collaborationUpdateTimers.get(conversationId);
+    if (timer) {
+      clearTimeout(timer);
+      this.collaborationUpdateTimers.delete(conversationId);
+    }
+    this.publishCollaborationUpdate(conversationId);
+  }
+
+  /** Observation only: a failed push is logged and never affects the run. */
+  private publishCollaborationUpdate(conversationId: string): void {
+    try {
+      this.events.publish(conversationId, {
+        type: "a2a_run_update",
+        conversationId,
+        status: this.getCollaborationStatus(conversationId),
+      });
+    } catch (error) {
+      logger.warn({ err: error, conversationId }, "Failed to publish collaboration run update");
+    }
   }
 
   private publishCollaborationLimit(run: CollaborationRun): void {
     if (run.limitNotified) return;
     run.limitNotified = true;
+    this.scheduleCollaborationUpdate(run.conversationId);
     const notice = createMessage({
       conversationId: run.conversationId,
       fromType: "agent",

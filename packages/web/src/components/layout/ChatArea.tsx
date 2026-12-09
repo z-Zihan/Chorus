@@ -33,6 +33,7 @@ import { api, type A2AMode } from "@/services/api";
 import type { Agent } from "@chorus/shared";
 import { logger } from "@/utils/logger";
 import { GroupMemberList } from "@/components/chat/GroupMemberList";
+import { CollaborationStatusStrip } from "@/components/chat/CollaborationStatusStrip";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { ConnectionStatus } from "@/components/hub/ConnectionStatus";
@@ -54,6 +55,9 @@ export function ChatArea() {
   const dismissA2AConfirmation = useChatStore((s) => s.dismissA2AConfirmation);
   const syncConversation = useChatStore((s) => s.syncConversation);
   const typingAgents = useChatStore((s) => s.typingAgents);
+  const collaborationStatus = useChatStore((s) => s.collaborationStatus);
+  const collaborationReceivedAt = useChatStore((s) => s.collaborationReceivedAt);
+  const fetchCollaborationStatus = useChatStore((s) => s.fetchCollaborationStatus);
   const openSidebar = useUIStore((s) => s.openSidebar);
   const hubConnectionState = useHubStore((s) => s.hubConnectionState);
   const [confirmationSubmitting, setConfirmationSubmitting] = useState(false);
@@ -65,6 +69,11 @@ export function ChatArea() {
     currentConv?.agentIds
       .map((agentId) => agents.find((agent) => agent.id === agentId))
       .filter((agent): agent is NonNullable<typeof agent> => Boolean(agent)) ?? [];
+
+  // Initial collaboration snapshot; a2a_run_update pushes keep it current.
+  useEffect(() => {
+    if (currentConversationId) void fetchCollaborationStatus(currentConversationId);
+  }, [currentConversationId, fetchCollaborationStatus]);
 
   useEffect(() => {
     if (!pendingConfirmation) return;
@@ -419,7 +428,12 @@ export function ChatArea() {
         )}
 
       {/* Messages */}
-      <div className="flex-1 overflow-hidden">
+      <div className="relative flex-1 overflow-hidden">
+        <CollaborationStatusStrip
+          status={collaborationStatus}
+          receivedAt={collaborationReceivedAt}
+          agents={agents}
+        />
         <MessageList />
       </div>
 

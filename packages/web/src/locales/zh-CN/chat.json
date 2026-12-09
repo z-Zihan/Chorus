@@ -46,6 +46,18 @@
   "a2aCancelled": "A2A 调用已取消",
   "a2aRoundLimitReached": "自动协作已达到 {{count}} 轮上限并停止。你可以调整任务要求后重新发送，或在设置中修改上限。",
   "a2aTaskTimeoutReached": "自动协作已达到 {{count}} 分钟总时限并停止。请缩小任务范围后重新发送。",
+  "collaborationStatus": {
+    "label": "Agent 协作进行中",
+    "participants": "参与方：{{names}}",
+    "round": "第 {{used}}/{{max}} 轮",
+    "elapsed": "已用时 {{time}}",
+    "stopping": {
+      "cancelled": "正在停止：已取消",
+      "task_timeout": "正在停止：已达时间上限",
+      "unknown": "正在停止…"
+    },
+    "moreRuns_other": "另有 {{count}} 个协作"
+  },
   "hubDelivery": {
     "transport": "传输",
     "execution": "执行",

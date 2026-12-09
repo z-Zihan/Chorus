@@ -404,6 +404,9 @@ type ServerEvent =
   | { type: "stream"; eventId: string; messageId: string; chunk: StreamChunk }
   | { type: "a2a_call"; from: string; to: string; message: string; threadId: string }
   | { type: "a2a_response"; threadId: string; chunk: StreamChunk }
+  // 协作 run 有意义变化时推送（run 开始、调用结束/轮次推进、stopping、run 结束）；
+  // 同会话 250ms 合并，结束时立即推送最终（通常 inactive）快照；status 与 a2a-status 接口同形
+  | { type: "a2a_run_update"; eventId: string; conversationId: string; status: CollaborationStatus }
   | { type: "agent_status"; agentId: string; status: AgentStatus }
   | { type: "typing"; agentId: string; conversationId: string; isTyping: boolean }
   | { type: "error"; eventId: string; message: string }
@@ -532,7 +535,7 @@ CREATE INDEX idx_agents_owner ON agents(owner_id, owner_type);
 | GET | `/api/conversations/:id/messages` | 获取会话消息历史 |
 | POST | `/api/conversations/:id/messages` | 发送消息（非流式） |
 | GET/PATCH | `/api/conversations/:id/a2a-mode` | 查询或设置会话 A2A 模式 |
-| GET | `/api/conversations/:id/a2a-status` | 只读查询会话进行中的协作 run（轮次/墙钟预算、参与者、各调用状态；不含消息原文） |
+| GET | `/api/conversations/:id/a2a-status` | 只读查询会话进行中的协作 run（轮次/墙钟预算、参与者、各调用状态；不含消息原文）；变化通过 WS `a2a_run_update` 推送 |
 | POST | `/api/a2a/confirm` | 批准或拒绝待确认 A2A 调用 |
 | GET | `/api/hub/status` | 获取 Relay/P2P 状态和已知 Hub |
 | GET | `/api/hub/contacts` | 获取当前已知 Hub 联系人；不是完整 Agent 目录 |

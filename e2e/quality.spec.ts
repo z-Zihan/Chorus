@@ -1,7 +1,12 @@
 import AxeBuilder from "@axe-core/playwright";
 import { expect, test as base, type Page, type Route } from "@playwright/test";
 
-type FixtureMode = "default" | "onboarding-error" | "onboarding-load-error" | "conversation-error";
+type FixtureMode =
+  | "default"
+  | "onboarding-error"
+  | "onboarding-load-error"
+  | "conversation-error"
+  | "collaboration-active";
 
 interface FixtureState {
   mode: FixtureMode;
@@ -221,6 +226,40 @@ async function installApiFixture(page: Page) {
         callTimeoutMinutes: fixtureState.a2aCallTimeoutMinutes,
       });
     }
+    const a2aStatus = /^\/conversations\/([^/]+)\/a2a-status$/u.exec(path);
+    if (a2aStatus) {
+      const conversationId = a2aStatus[1];
+      if (fixtureState.mode !== "collaboration-active" || conversationId !== "fixture-group") {
+        return json(route, { conversationId, active: false, runs: [] });
+      }
+      const startedAt = Date.now() - 65_000;
+      return json(route, {
+        conversationId,
+        active: true,
+        runs: [
+          {
+            runId: "fixture-run",
+            state: "running",
+            initiator: {
+              type: "user",
+              messageId: "fixture-user-msg",
+              agentIds: ["fixture-claude"],
+            },
+            participants: ["fixture-claude", "fixture-codex"],
+            rounds: { used: 2, max: 12, remaining: 10, limitReached: false },
+            time: {
+              startedAt,
+              elapsedMs: 65_000,
+              limitMs: 1_200_000,
+              remainingMs: 1_135_000,
+              callTimeoutMs: 300_000,
+            },
+            calls: [],
+            lastActivityAt: Date.now(),
+          },
+        ],
+      });
+    }
     if (/^\/conversations\/[^/]+\/a2a-mode$/u.test(path)) {
       return json(route, { mode: "mention" });
     }
@@ -273,8 +312,10 @@ async function setPreferences(page: Page, language: "en" | "zh-CN", theme: "dark
   );
 }
 
-async function expectNoSeriousAxeViolations(page: Page) {
-  const axe = await new AxeBuilder({ page }).analyze();
+async function expectNoSeriousAxeViolations(page: Page, scope?: string) {
+  const builder = new AxeBuilder({ page });
+  if (scope) builder.include(scope);
+  const axe = await builder.analyze();
   const serious = axe.violations.filter(
     (violation) => violation.impact === "serious" || violation.impact === "critical",
   );
@@ -604,4 +645,26 @@ test("group A2A and export menus expose named keyboard actions", async ({ page }
   await expect(page.getByRole("menuitem", { name: "导出为 JSON" })).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(exportTrigger).toBeFocused();
+});
+
+test("group collaboration status strip is named, compact and passes the axe gate", async ({
+  page,
+}) => {
+  setFixtureMode(page, "collaboration-active");
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Fixture Group 不到/ }).click();
+
+  const strip = page.getByRole("group", { name: "Agent 协作进行中" });
+  await expect(strip).toBeVisible();
+  await expect(strip.getByRole("status")).toContainText("参与方：Fixture Claude, Fixture Codex");
+  await expect(strip.getByRole("status")).toContainText("第 2/12 轮");
+  await expect(strip.getByRole("timer", { name: /^已用时 1:0\d$/u })).toBeVisible();
+  // Scoped to the strip: the group view's composer has a separate, pre-existing
+  // label-content-name-mismatch on the Agent selector button.
+  await expectNoSeriousAxeViolations(page, '[data-testid="collaboration-status-strip"]');
+
+  // Switching to a conversation without a run hides the strip.
+  await page.getByRole("button", { name: /^Fixture DM/ }).click();
+  await expect(page.getByRole("group", { name: "Agent 协作进行中" })).toHaveCount(0);
 });
