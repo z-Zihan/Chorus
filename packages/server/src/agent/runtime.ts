@@ -18,7 +18,12 @@ import {
 import type { Repository } from "../db/repository";
 import type { EventHub } from "../ws/events";
 import { messageFromError } from "./adapter";
-import { A2ABus, type A2AAuthorizationRequest, type A2AAuthorizationResult } from "./a2a-bus";
+import {
+  A2ABus,
+  type A2AAuthorizationRequest,
+  type A2AAuthorizationResult,
+  type A2ABlockReason,
+} from "./a2a-bus";
 import { AdapterMetrics, type AgentMetrics } from "./metrics";
 import { A2APermissions, type A2APermissionMode } from "./permissions";
 import type { AgentRegistry } from "./registry";
@@ -163,10 +168,9 @@ export class AgentRuntime {
     const pending = this.pendingA2AConfirmations.get(threadId);
     if (!pending) return false;
     this.clearPendingA2AConfirmation(threadId, pending);
-    pending.resolve({
-      approved,
-      error: approved ? undefined : "A2A 调用未获批准",
-    });
+    pending.resolve(
+      approved ? { approved } : { approved, error: "A2A 调用未获批准", reason: "rejected" },
+    );
     return true;
   }
 
@@ -511,6 +515,18 @@ export class AgentRuntime {
         { conversationId, fromAgentId, toAgentId, reason: authorization.error },
         "Blocked agent mention forwarding by A2A permission",
       );
+      // Surface the dropped hop in the conversation; a user-initiated stop is
+      // already visible, so only policy outcomes get a notice.
+      if (authorization.reason !== "cancelled" && !collaborationRun?.controller.signal.aborted) {
+        this.publishBlockedAgentRoute(
+          conversationId,
+          fromAgentId,
+          toAgentId,
+          authorization.reason ?? "denied",
+          parentMessageId,
+          collaborationRun,
+        );
+      }
       return;
     }
 
@@ -777,6 +793,46 @@ export class AgentRuntime {
     );
   }
 
+  /**
+   * A mention hop the A2A permission gate refused used to vanish without a
+   * trace: the sender's "@Name ..." stayed in the transcript and the target
+   * never answered. Record why, like the round-limit and timeout notices.
+   */
+  private publishBlockedAgentRoute(
+    conversationId: string,
+    fromAgentId: string,
+    toAgentId: string,
+    reason: Exclude<A2ABlockReason, "cancelled">,
+    parentMessageId?: string,
+    run?: CollaborationRun,
+  ): void {
+    const fromName = this.registry.get(fromAgentId)?.name ?? fromAgentId;
+    const toName = this.registry.get(toAgentId)?.name ?? toAgentId;
+    const why =
+      reason === "rejected"
+        ? "the forward was not approved"
+        : reason === "expired"
+          ? "the approval request expired"
+          : "agent-to-agent messaging is disabled for this conversation";
+    const notice = createMessage({
+      conversationId,
+      fromType: "agent",
+      fromId: "chorus-system",
+      content: `[system] ${fromName}'s message to ${toName} was not delivered: ${why}.`,
+      status: "done",
+      parentId: parentMessageId,
+      metadata: {
+        systemNotice: "a2a_route_blocked",
+        a2aBlockReason: reason,
+        a2aFromAgentId: fromAgentId,
+        a2aToAgentId: toAgentId,
+        ...(run ? { a2aRunId: run.id } : {}),
+      },
+    });
+    this.repository.saveMessage(notice);
+    this.events.publish(conversationId, { type: "message", message: notice });
+  }
+
   private publishCollaborationTimeout(run: CollaborationRun): void {
     if (run.timeoutNotified) return;
     run.timeoutNotified = true;
@@ -892,9 +948,9 @@ export class AgentRuntime {
   private async authorizeA2A(request: A2AAuthorizationRequest): Promise<A2AAuthorizationResult> {
     const mode = this.a2aPermissions.getPermission(request.conversationId);
     if (mode === "auto") return { approved: true };
-    if (mode === "deny") return { approved: false, error: "A2A 调用已被禁用" };
+    if (mode === "deny") return { approved: false, error: "A2A 调用已被禁用", reason: "denied" };
     if (request.signal?.aborted) {
-      return { approved: false, error: "A2A 调用未获批准" };
+      return { approved: false, error: "A2A 调用未获批准", reason: "cancelled" };
     }
 
     const expiresAt = Date.now() + 30_000;
@@ -903,14 +959,14 @@ export class AgentRuntime {
         const pending = this.pendingA2AConfirmations.get(request.threadId);
         if (!pending) return;
         this.clearPendingA2AConfirmation(request.threadId, pending);
-        resolve({ approved: false, error: "A2A 调用确认超时" });
+        resolve({ approved: false, error: "A2A 调用确认超时", reason: "expired" });
       }, 30_000);
       const abort = request.signal
         ? () => {
             const pending = this.pendingA2AConfirmations.get(request.threadId);
             if (!pending) return;
             this.clearPendingA2AConfirmation(request.threadId, pending);
-            resolve({ approved: false, error: "A2A 调用未获批准" });
+            resolve({ approved: false, error: "A2A 调用未获批准", reason: "cancelled" });
           }
         : undefined;
       this.pendingA2AConfirmations.set(request.threadId, {

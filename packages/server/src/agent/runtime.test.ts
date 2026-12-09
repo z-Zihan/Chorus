@@ -78,26 +78,126 @@ describe("AgentRuntime A2A permissions", () => {
     await expect(resultPromise).resolves.toContain("已分析任务");
   });
 
-  it("blocks mention forwarding in deny mode (the default mention path honors a2aPolicy)", async () => {
-    runtime.setA2APermission(conversationId, "deny");
+  function mockMentioningCaller(): { calleeInput: () => string } {
+    const caller = registry.getAdapter("caller");
     const callee = registry.getAdapter("callee");
-    if (!callee) throw new Error("Missing test adapter");
+    if (!caller || !callee) throw new Error("Missing test adapters");
     let calleeInput = "";
+    vi.spyOn(caller, "handleMessage").mockImplementation(async function* () {
+      yield { type: "text", content: "@Callee 你好吗" };
+      yield { type: "done", content: "" };
+    });
     vi.spyOn(callee, "handleMessage").mockImplementation(async function* (message) {
       calleeInput = message;
       yield { type: "text", content: "你好，我是 Callee。" };
       yield { type: "done", content: "" };
     });
+    return { calleeInput: () => calleeInput };
+  }
+
+  function blockedRouteNotices() {
+    return repository
+      .listAllMessages(conversationId)
+      .filter((message) => message.metadata?.systemNotice === "a2a_route_blocked");
+  }
+
+  async function pendingConfirmationThreadId(publish: { mock: { calls: unknown[][] } }) {
+    let threadId = "";
+    await vi.waitFor(() => {
+      const event = publish.mock.calls
+        .map((call) => call[1] as { type: string; threadId?: string })
+        .find((item) => item.type === "a2a_confirmation_required");
+      if (!event?.threadId) throw new Error("Confirmation not requested yet");
+      threadId = event.threadId;
+    });
+    return threadId;
+  }
+
+  it("blocks mention forwarding in deny mode and records why in the conversation", async () => {
+    runtime.setA2APermission(conversationId, "deny");
+    const { calleeInput } = mockMentioningCaller();
 
     await runtime.handleUserMessage(conversationId, "给 Callee 发一条消息，你好吗", [], "caller");
 
-    expect(calleeInput).toBe("");
-    // Only the user message and the caller's own reply — no forwarded hop.
+    expect(calleeInput()).toBe("");
     const messages = repository.listAllMessages(conversationId);
-    expect(messages.filter((message) => message.toType === "agent")).toHaveLength(1);
     expect(
       messages.some((message) => message.fromType === "agent" && message.toType === "agent"),
     ).toBe(false);
+    const callerReply = messages.find((message) => message.fromId === "caller");
+    expect(blockedRouteNotices()).toEqual([
+      expect.objectContaining({
+        fromId: "chorus-system",
+        parentId: callerReply?.id,
+        content:
+          "[system] Caller's message to Callee was not delivered: agent-to-agent messaging is disabled for this conversation.",
+        metadata: expect.objectContaining({
+          systemNotice: "a2a_route_blocked",
+          a2aBlockReason: "denied",
+          a2aFromAgentId: "caller",
+          a2aToAgentId: "callee",
+          a2aRunId: expect.any(String),
+        }),
+      }),
+    ]);
+  });
+
+  it("records a rejected mention forward in confirm mode", async () => {
+    runtime.setA2APermission(conversationId, "confirm");
+    const { calleeInput } = mockMentioningCaller();
+    const publish = vi.spyOn(events, "publish");
+
+    const task = runtime.handleUserMessage(conversationId, "问一下 Callee", [], "caller");
+    expect(runtime.confirmA2A(await pendingConfirmationThreadId(publish), false)).toBe(true);
+    await task;
+
+    expect(calleeInput()).toBe("");
+    expect(blockedRouteNotices()).toEqual([
+      expect.objectContaining({
+        content:
+          "[system] Caller's message to Callee was not delivered: the forward was not approved.",
+        metadata: expect.objectContaining({ a2aBlockReason: "rejected" }),
+      }),
+    ]);
+  });
+
+  it("records an expired mention forward confirmation", async () => {
+    runtime.setA2APermission(conversationId, "confirm");
+    mockMentioningCaller();
+    const publish = vi.spyOn(events, "publish");
+    vi.useFakeTimers();
+    try {
+      const task = runtime.handleUserMessage(conversationId, "问一下 Callee", [], "caller");
+      await pendingConfirmationThreadId(publish);
+      await vi.advanceTimersByTimeAsync(30_000);
+      await task;
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(blockedRouteNotices()).toEqual([
+      expect.objectContaining({
+        metadata: expect.objectContaining({ a2aBlockReason: "expired" }),
+      }),
+    ]);
+  });
+
+  it("does not add a blocked-route notice when the user cancels a pending confirmation", async () => {
+    runtime.setA2APermission(conversationId, "confirm");
+    const { calleeInput } = mockMentioningCaller();
+    const publish = vi.spyOn(events, "publish");
+
+    const task = runtime.handleUserMessage(conversationId, "问一下 Callee", [], "caller");
+    await pendingConfirmationThreadId(publish);
+    const callerReply = repository
+      .listAllMessages(conversationId)
+      .find((message) => message.fromId === "caller");
+    if (!callerReply) throw new Error("Missing caller reply");
+    runtime.cancel(callerReply.id);
+    await task;
+
+    expect(calleeInput()).toBe("");
+    expect(blockedRouteNotices()).toEqual([]);
   });
 
   it("routes an agent output mention as a visible message in the same conversation", async () => {

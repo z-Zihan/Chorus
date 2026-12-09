@@ -22,9 +22,17 @@ export interface A2AAuthorizationRequest {
   signal?: AbortSignal;
 }
 
+/**
+ * Why an A2A hop was not approved: the conversation policy is `deny`, the user
+ * rejected the confirmation, the confirmation expired, or the request was
+ * aborted (user stop / collaboration cancel) while waiting.
+ */
+export type A2ABlockReason = "denied" | "rejected" | "expired" | "cancelled";
+
 export interface A2AAuthorizationResult {
   approved: boolean;
   error?: string;
+  reason?: A2ABlockReason;
 }
 
 export type A2AAuthorizer = (request: A2AAuthorizationRequest) => Promise<A2AAuthorizationResult>;
