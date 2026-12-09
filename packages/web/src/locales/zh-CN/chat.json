@@ -7,7 +7,7 @@
   "browseConversations": "浏览会话",
   "participatingAgents": "参与会话的 Agents",
   "agentSelector": {
-    "label": "选择 Agent",
+    "labelPrefix": "选择 Agent：",
     "all": "全部",
     "allAgents": "全部 Agents",
     "search": "搜索 Agents…",
