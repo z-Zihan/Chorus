@@ -146,6 +146,17 @@ export function registerConversationRoutes(
     return { mode: conversation.a2aMode ?? "mention" };
   });
 
+  // Read-only progress of in-flight mention-forwarding collaboration runs.
+  app.get<{ Params: { id: string } }>(
+    "/api/conversations/:id/a2a-status",
+    async (request, reply) => {
+      if (!repository.getConversation(request.params.id)) {
+        return reply.code(404).send({ error: "Conversation not found" });
+      }
+      return runtime.getCollaborationStatus(request.params.id);
+    },
+  );
+
   app.patch<{ Params: { id: string } }>(
     "/api/conversations/:id/a2a-mode",
     async (request, reply) => {

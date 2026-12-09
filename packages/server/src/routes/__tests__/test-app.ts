@@ -12,6 +12,7 @@ export interface TestContext {
   app: FastifyInstance;
   repository: Repository;
   registry: AgentRegistry;
+  runtime: AgentRuntime;
   scheduler: Scheduler;
 }
 
@@ -55,7 +56,7 @@ export async function buildTestContext(): Promise<TestContext> {
     database.sqlite.close();
   });
   await app.ready();
-  return { app, repository, registry, scheduler };
+  return { app, repository, registry, runtime, scheduler };
 }
 
 export async function buildTestApp(): Promise<FastifyInstance> {

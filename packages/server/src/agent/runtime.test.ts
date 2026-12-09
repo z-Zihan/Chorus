@@ -429,6 +429,44 @@ describe("AgentRuntime A2A permissions", () => {
     );
   });
 
+  it("exposes a read-only status snapshot of the in-flight collaboration run", async () => {
+    const caller = registry.getAdapter("caller");
+    const callee = registry.getAdapter("callee");
+    if (!caller || !callee) throw new Error("Missing test adapters");
+    vi.spyOn(caller, "handleMessage").mockImplementation(async function* () {
+      yield { type: "text", content: "@Callee check the migration" };
+      yield { type: "done", content: "" };
+    });
+    let snapshotDuringCallee: ReturnType<AgentRuntime["getCollaborationStatus"]> | undefined;
+    vi.spyOn(callee, "handleMessage").mockImplementation(async function* () {
+      snapshotDuringCallee = runtime.getCollaborationStatus(conversationId);
+      yield { type: "text", content: "checked" };
+      yield { type: "done", content: "" };
+    });
+
+    expect(runtime.getCollaborationStatus(conversationId)).toEqual({
+      conversationId,
+      active: false,
+      runs: [],
+    });
+    await runtime.handleUserMessage(conversationId, "Verify the migration", [], "caller");
+
+    expect(snapshotDuringCallee?.active).toBe(true);
+    const run = snapshotDuringCallee?.runs[0];
+    expect(run).toMatchObject({
+      state: "running",
+      initiator: { type: "user", agentIds: ["caller"] },
+      participants: ["caller", "callee"],
+      rounds: { used: 1, max: 12, remaining: 11, limitReached: false },
+    });
+    expect(run?.calls.map((call) => [call.agentId, call.round, call.state])).toEqual([
+      ["caller", 0, "done"],
+      ["callee", 1, "running"],
+    ]);
+    expect(JSON.stringify(snapshotDuringCallee)).not.toContain("migration");
+    expect(runtime.getCollaborationStatus(conversationId).active).toBe(false);
+  });
+
   it("preserves a client message ID so optimistic UI state has exact correlation", async () => {
     await runtime.handleUserMessage(
       conversationId,

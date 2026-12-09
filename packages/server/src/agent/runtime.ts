@@ -31,6 +31,13 @@ import { logger } from "../utils/logger";
 import type { HubMessageRouter } from "../hub/message-router";
 import type { RelayClient } from "../hub/relay-client";
 import { buildAgentHandoff } from "./handoff";
+import {
+  buildCollaborationStatus,
+  type CollaborationCallRecord,
+  type CollaborationCallState,
+  type CollaborationRunState,
+  type CollaborationStatus,
+} from "./collaboration-status";
 
 export {
   DEFAULT_A2A_MAX_ROUNDS,
@@ -44,19 +51,14 @@ export const DEFAULT_A2A_TASK_TIMEOUT_MS = 20 * 60_000;
 const A2A_MAX_ROUNDS_SETTING = "a2a.maxRounds";
 const A2A_CALL_TIMEOUT_MINUTES_SETTING = "a2a.callTimeoutMinutes";
 
-interface CollaborationRun {
-  id: string;
-  conversationId: string;
+interface CollaborationRun extends CollaborationRunState {
   objective: string;
-  maxRounds: number;
-  callTimeoutMs: number;
-  taskTimeoutMs: number;
-  roundsUsed: number;
   controller: AbortController;
   taskTimeout?: ReturnType<typeof setTimeout>;
   messageIds: Set<string>;
-  limitNotified: boolean;
   timeoutNotified: boolean;
+  /** Observation-only bookkeeping for the status snapshot; never read by execution. */
+  calls: CollaborationCallRecord[];
 }
 
 export class AgentRuntime {
@@ -400,7 +402,10 @@ export class AgentRuntime {
     });
     this.repository.saveMessage(reply);
     this.events.publish(conversationId, { type: "message", message: reply });
-    if (collaborationRun) this.trackCollaborationMessage(collaborationRun, reply.id);
+    if (collaborationRun) {
+      this.trackCollaborationMessage(collaborationRun, reply.id);
+      this.recordCollaborationCallStart(collaborationRun, reply.id, agentId);
+    }
     await this.streamReply(reply, content, mentionedAgents, adapter, collaborationRun);
   }
 
@@ -577,12 +582,20 @@ export class AgentRuntime {
     const collaborationRun = collaborationRunId
       ? this.collaborationRuns.get(collaborationRunId)
       : undefined;
+    if (collaborationRun && !collaborationRun.controller.signal.aborted) {
+      collaborationRun.stopReason ??= "cancelled";
+    }
     collaborationRun?.controller.abort(
       new DOMException("Agent collaboration cancelled", "AbortError"),
     );
     const controller = this.controllers.get(messageId);
     if (controller) controller.abort();
     else this.a2aBus.cancel(messageId);
+  }
+
+  /** Read-only snapshot of this conversation's in-flight collaboration runs. */
+  getCollaborationStatus(conversationId: string, now = Date.now()): CollaborationStatus {
+    return buildCollaborationStatus(conversationId, this.collaborationRuns.values(), now);
   }
 
   getMetrics(): Record<string, AgentMetrics>;
@@ -656,11 +669,13 @@ export class AgentRuntime {
         signal,
       })) {
         chunks.push(chunk);
+        if (collaborationRun) collaborationRun.lastActivityAt = Date.now();
         if (chunk.type === "text" && !chunk.threadId) output += chunk.content;
         this.events.publish(reply.conversationId, { type: "stream", messageId: reply.id, chunk });
         this.publishA2A(reply.conversationId, reply.id, adapter.id, content, chunk);
       }
       this.finish(reply, output, "done", chunks, startedAt, adapter.id);
+      this.recordCollaborationCallEnd(collaborationRun, reply.id, "done");
       this.metrics.recordInvocation(adapter.id, Date.now() - startedAt, true);
       if (a2aMode === "mention" && conversation?.type === "group") {
         agentMessagesToRoute = findAgentMessages(
@@ -697,6 +712,11 @@ export class AgentRuntime {
         chunk: errorChunk,
       });
       this.finish(reply, output || detail, status, chunks, startedAt, adapter.id);
+      this.recordCollaborationCallEnd(
+        collaborationRun,
+        reply.id,
+        cancelled ? "cancelled" : output ? "partial" : "error",
+      );
       this.metrics.recordInvocation(adapter.id, Date.now() - startedAt, false);
     } finally {
       this.controllers.delete(reply.id);
@@ -730,9 +750,14 @@ export class AgentRuntime {
     const controller = new AbortController();
     const callTimeoutMs = settings.callTimeoutMinutes * 60_000;
     const taskTimeoutMs = Math.max(DEFAULT_A2A_TASK_TIMEOUT_MS, callTimeoutMs);
+    const startedAt = Date.now();
     const run: CollaborationRun = {
       id: randomUUID(),
       conversationId,
+      rootMessageId,
+      startedAt,
+      lastActivityAt: startedAt,
+      calls: [],
       objective,
       maxRounds: settings.maxRounds,
       callTimeoutMs,
@@ -744,6 +769,7 @@ export class AgentRuntime {
       timeoutNotified: false,
     };
     run.taskTimeout = setTimeout(() => {
+      if (!controller.signal.aborted) run.stopReason ??= "task_timeout";
       this.publishCollaborationTimeout(run);
       controller.abort(new DOMException("Agent collaboration task timed out", "TimeoutError"));
     }, taskTimeoutMs);
@@ -758,7 +784,30 @@ export class AgentRuntime {
     this.collaborationRunByMessageId.set(messageId, run.id);
   }
 
+  private recordCollaborationCallStart(
+    run: CollaborationRun,
+    messageId: string,
+    agentId: string,
+  ): void {
+    const startedAt = Date.now();
+    run.calls.push({ messageId, agentId, round: run.roundsUsed, state: "running", startedAt });
+    run.lastActivityAt = startedAt;
+  }
+
+  private recordCollaborationCallEnd(
+    run: CollaborationRun | undefined,
+    messageId: string,
+    state: Exclude<CollaborationCallState, "running">,
+  ): void {
+    const call = run?.calls.find((item) => item.messageId === messageId);
+    if (!run || !call) return;
+    call.state = state;
+    call.endedAt = Date.now();
+    run.lastActivityAt = call.endedAt;
+  }
+
   private finishCollaborationRun(run: CollaborationRun): void {
+    run.endedAt = Date.now();
     if (run.taskTimeout) clearTimeout(run.taskTimeout);
     this.collaborationRuns.delete(run.id);
     for (const messageId of run.messageIds) this.collaborationRunByMessageId.delete(messageId);
