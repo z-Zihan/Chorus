@@ -7,18 +7,22 @@
  * text or the user's objective.
  */
 
-export type CollaborationCallState = "running" | "done" | "partial" | "error" | "cancelled";
-export type CollaborationStopReason = "task_timeout" | "cancelled";
+import type {
+  CollaborationCallRecord,
+  CollaborationRunSnapshot,
+  CollaborationStatus,
+  CollaborationStopReason,
+} from "@chorus/shared";
 
-/** One agent invocation that belongs to a run (round 0 = the user's first hop). */
-export interface CollaborationCallRecord {
-  messageId: string;
-  agentId: string;
-  round: number;
-  state: CollaborationCallState;
-  startedAt: number;
-  endedAt?: number;
-}
+// The public snapshot shapes live in @chorus/shared (they travel over the
+// `a2a_run_update` WebSocket event too); re-exported for existing imports.
+export type {
+  CollaborationCallRecord,
+  CollaborationCallState,
+  CollaborationRunSnapshot,
+  CollaborationStatus,
+  CollaborationStopReason,
+} from "@chorus/shared";
 
 /** The subset of runtime run state the snapshot is derived from. */
 export interface CollaborationRunState {
@@ -37,31 +41,6 @@ export interface CollaborationRunState {
   stopReason?: CollaborationStopReason;
   /** Set when the run has been torn down; such runs are not reported. */
   endedAt?: number;
-}
-
-export interface CollaborationRunSnapshot {
-  runId: string;
-  /** `running`, or `stopping` once aborted while calls are still unwinding. */
-  state: "running" | "stopping";
-  stopReason?: CollaborationStopReason;
-  initiator: { type: "user"; messageId: string; agentIds: string[] };
-  participants: string[];
-  rounds: { used: number; max: number; remaining: number; limitReached: boolean };
-  time: {
-    startedAt: number;
-    elapsedMs: number;
-    limitMs: number;
-    remainingMs: number;
-    callTimeoutMs: number;
-  };
-  calls: CollaborationCallRecord[];
-  lastActivityAt: number;
-}
-
-export interface CollaborationStatus {
-  conversationId: string;
-  active: boolean;
-  runs: CollaborationRunSnapshot[];
 }
 
 export function buildCollaborationRunSnapshot(

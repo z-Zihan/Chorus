@@ -1,4 +1,5 @@
 import type { AgentStatus } from "./agent";
+import type { CollaborationStatus } from "./collaboration";
 import type { Message, StreamChunk } from "./message";
 import type { TransportStatusUpdate } from "./relay";
 
@@ -41,6 +42,17 @@ export type ServerEvent =
       to: string;
       message: string;
       expiresAt: number;
+    }
+  | {
+      /**
+       * Collaboration status of a conversation after a meaningful change: run
+       * start, a call ending / the next round starting, stopping, run end. The
+       * last update of a finished run reports that run gone (usually inactive).
+       */
+      type: "a2a_run_update";
+      eventId: string;
+      conversationId: string;
+      status: CollaborationStatus;
     }
   | { type: "a2a_response"; eventId: string; threadId: string; chunk: StreamChunk }
   | {

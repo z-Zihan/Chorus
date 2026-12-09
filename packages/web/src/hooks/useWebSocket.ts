@@ -39,6 +39,9 @@ export function useWebSocket(enabled = true) {
   useEffect(() => {
     if (!enabled) return;
     let mounted = true;
+    // This effect re-runs per open conversation; its first connection follows
+    // ChatArea's initial a2a-status fetch, later ones are reconnects.
+    let hasOpened = false;
 
     const sendEvent = (event: ClientEvent): boolean => {
       const ws = wsRef.current;
@@ -153,6 +156,11 @@ export function useWebSocket(enabled = true) {
               expiresAt: event.expiresAt,
             });
           }
+          break;
+
+        case "a2a_run_update":
+          // The store ignores snapshots for conversations that are not open.
+          useChatStore.getState().applyCollaborationStatus(event.status);
           break;
 
         case "a2a_response":
@@ -286,7 +294,13 @@ export function useWebSocket(enabled = true) {
               lastEventId: lastEventId.current,
             }),
           );
+          // Updates may have been missed while disconnected: resync after
+          // re-subscribing so no a2a_run_update can fall in between.
+          if (hasOpened) {
+            void useChatStore.getState().fetchCollaborationStatus(currentConversationId);
+          }
         }
+        hasOpened = true;
         for (const event of pendingEvents.current.splice(0)) {
           ws.send(JSON.stringify(event));
         }

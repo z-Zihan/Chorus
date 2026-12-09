@@ -2,7 +2,7 @@ import type { AppConfig } from "@chorus/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDatabase, type DatabaseContext } from "../db";
 import { Repository } from "../db/repository";
-import { EventHub } from "../ws/events";
+import { EventHub, type ServerEventPayload } from "../ws/events";
 import { AgentRegistry } from "./registry";
 import { AgentRuntime, DEFAULT_A2A_TASK_TIMEOUT_MS } from "./runtime";
 
@@ -465,6 +465,173 @@ describe("AgentRuntime A2A permissions", () => {
     ]);
     expect(JSON.stringify(snapshotDuringCallee)).not.toContain("migration");
     expect(runtime.getCollaborationStatus(conversationId).active).toBe(false);
+  });
+
+  function runUpdates(publish: { mock: { calls: unknown[][] } }) {
+    return publish.mock.calls
+      .map((call) => call[1] as ServerEventPayload)
+      .flatMap((event) => (event.type === "a2a_run_update" ? [event] : []));
+  }
+
+  function deferred() {
+    let release = () => {};
+    const promise = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    return { promise, release };
+  }
+
+  it("pushes a2a_run_update at run start, round advance, stopping and end — not per chunk", async () => {
+    vi.useFakeTimers();
+    try {
+      const caller = registry.getAdapter("caller");
+      const callee = registry.getAdapter("callee");
+      if (!caller || !callee) throw new Error("Missing test adapters");
+      const callerGate = deferred();
+      const calleeGate = deferred();
+      vi.spyOn(caller, "handleMessage").mockImplementation(async function* () {
+        for (let index = 0; index < 5; index += 1) {
+          yield { type: "text", content: `part ${index} ` };
+          await new Promise((resolve) => setTimeout(resolve, 100));
+        }
+        await callerGate.promise;
+        yield { type: "text", content: "@Callee check the migration" };
+        yield { type: "done", content: "" };
+      });
+      // Ignores the abort signal on purpose: models a call that is still
+      // unwinding after the run was told to stop.
+      vi.spyOn(callee, "handleMessage").mockImplementation(async function* () {
+        await calleeGate.promise;
+        yield { type: "text", content: "checked" };
+        yield { type: "done", content: "" };
+      });
+      const publish = vi.spyOn(events, "publish");
+
+      const task = runtime.handleUserMessage(conversationId, "Verify the migration", [], "caller");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(runUpdates(publish)).toHaveLength(0);
+
+      // Run start + first call start coalesce into one update.
+      await vi.advanceTimersByTimeAsync(250);
+      expect(runUpdates(publish)).toHaveLength(1);
+      const started = runUpdates(publish)[0];
+      if (!started) throw new Error("Missing start update");
+      expect(started.conversationId).toBe(conversationId);
+      expect(started.status).toMatchObject({ conversationId, active: true });
+      expect(started.status.runs[0]).toMatchObject({
+        state: "running",
+        participants: ["caller"],
+        rounds: { used: 0, max: 12 },
+      });
+      expect(started.status.runs[0]?.calls.map((call) => [call.agentId, call.state])).toEqual([
+        ["caller", "running"],
+      ]);
+
+      // Streaming chunks (lastActivityAt changes) are not change points.
+      await vi.advanceTimersByTimeAsync(1_000);
+      const streamed = publish.mock.calls.filter(
+        (call) => (call[1] as ServerEventPayload).type === "stream",
+      );
+      expect(streamed.length).toBeGreaterThanOrEqual(5);
+      expect(runUpdates(publish)).toHaveLength(1);
+
+      // Caller ends → round advances → callee starts: one coalesced update.
+      callerGate.release();
+      await vi.advanceTimersByTimeAsync(250);
+      expect(runUpdates(publish)).toHaveLength(2);
+      const advanced = runUpdates(publish)[1]?.status.runs[0];
+      expect(advanced).toMatchObject({
+        state: "running",
+        participants: ["caller", "callee"],
+        rounds: { used: 1, remaining: 11 },
+      });
+      expect(advanced?.calls.map((call) => [call.agentId, call.round, call.state])).toEqual([
+        ["caller", 0, "done"],
+        ["callee", 1, "running"],
+      ]);
+
+      const calleeReply = repository
+        .listAllMessages(conversationId)
+        .find((message) => message.fromId === "callee" && message.fromType === "agent");
+      if (!calleeReply) throw new Error("Callee reply missing");
+      runtime.cancel(calleeReply.id);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(runUpdates(publish)).toHaveLength(3);
+      expect(runUpdates(publish)[2]?.status.runs[0]).toMatchObject({
+        state: "stopping",
+        stopReason: "cancelled",
+      });
+
+      calleeGate.release();
+      await task;
+      expect(runUpdates(publish)).toHaveLength(4);
+      expect(runUpdates(publish)[3]?.status).toEqual({ conversationId, active: false, runs: [] });
+      expect(JSON.stringify(runUpdates(publish))).not.toContain("migration");
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(runUpdates(publish)).toHaveLength(4);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never loses the final inactive update to coalescing on a short run", async () => {
+    const caller = registry.getAdapter("caller");
+    if (!caller) throw new Error("Missing test adapter");
+    vi.spyOn(caller, "handleMessage").mockImplementation(async function* () {
+      yield { type: "text", content: "answer" };
+      yield { type: "done", content: "" };
+    });
+    const publish = vi.spyOn(events, "publish");
+
+    await runtime.handleUserMessage(conversationId, "Quick question", [], "caller");
+
+    const updates = runUpdates(publish);
+    expect(updates.at(-1)?.status).toEqual({ conversationId, active: false, runs: [] });
+    // The start update was still pending when the run ended; it is folded into the final one.
+    expect(updates).toHaveLength(1);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(runUpdates(publish)).toHaveLength(1);
+  });
+
+  it("does not push run updates for a conversation without collaboration", async () => {
+    const dmId = repository.createConversation("DM", "dm", ["caller"]).id;
+    const publish = vi.spyOn(events, "publish");
+
+    await runtime.handleUserMessage(dmId, "Hello", [], "caller");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+
+    expect(runUpdates(publish)).toHaveLength(0);
+  });
+
+  it("keeps the collaboration running when pushing a run update throws", async () => {
+    vi.useFakeTimers();
+    try {
+      const { calleeInput } = mockMentioningCaller();
+      const realPublish = events.publish.bind(events);
+      const publish = vi.spyOn(events, "publish").mockImplementation((id, payload) => {
+        if (payload.type === "a2a_run_update") throw new Error("socket exploded");
+        return realPublish(id, payload);
+      });
+
+      const task = runtime.handleUserMessage(conversationId, "Ask Callee", [], "caller");
+      await vi.advanceTimersByTimeAsync(1_000);
+      await task;
+
+      expect(runUpdates(publish).length).toBeGreaterThanOrEqual(1);
+      expect(calleeInput()).toContain("你好吗");
+      const messages = repository.listAllMessages(conversationId);
+      expect(messages).toContainEqual(
+        expect.objectContaining({
+          fromId: "callee",
+          status: "done",
+          content: "你好，我是 Callee。",
+        }),
+      );
+      expect(runtime.getCollaborationStatus(conversationId).active).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("preserves a client message ID so optimistic UI state has exact correlation", async () => {

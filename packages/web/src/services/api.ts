@@ -5,6 +5,7 @@ import type {
   AgentConfig,
   AgentMetrics,
   CliDetection,
+  CollaborationStatus,
   Conversation,
   ConversationType,
   CreateConversationInput,
@@ -216,6 +217,8 @@ export const api = {
       { method: "PATCH", body: JSON.stringify(settings) },
       silent,
     ),
+  getA2AStatus: (conversationId: string, silent = false) =>
+    request<CollaborationStatus>(`/conversations/${conversationId}/a2a-status`, undefined, silent),
   getA2AMode: (conversationId: string, silent = false) =>
     request<{ mode: A2AMode }>(`/conversations/${conversationId}/a2a-mode`, undefined, silent),
   setA2AMode: (conversationId: string, mode: A2AMode, silent = false) =>
