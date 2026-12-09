@@ -7,7 +7,7 @@
   "browseConversations": "Browse conversations",
   "participatingAgents": "Participating agents",
   "agentSelector": {
-    "label": "Choose an agent",
+    "labelPrefix": "Select agent:",
     "all": "All",
     "allAgents": "All Agents",
     "search": "Search agents…",

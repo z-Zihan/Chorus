@@ -56,6 +56,12 @@ export function AgentSelector({
   );
   const visibleSelectedAgents = selectedAgents.slice(0, 3);
   const hiddenSelectedCount = Math.max(0, selectedAgents.length - visibleSelectedAgents.length);
+  const triggerText =
+    selectedAgents.length === 0
+      ? t("agentSelector.selectAgents")
+      : selectedAgents.length === 1
+        ? selectedAgents[0].name
+        : t("agentSelector.agentsSelected", { count: selectedAgents.length });
 
   const toggleAgent = (agentId: string) => {
     if (agents.find((agent) => agent.id === agentId)?.stale) return;
@@ -80,7 +86,6 @@ export function AgentSelector({
           variant="ghost"
           size="sm"
           disabled={disabled}
-          aria-label={t("agentSelector.label")}
           className="h-8 max-w-52 shrink-0 gap-1.5 px-2"
         >
           {selectedAgents.length > 0 ? (
@@ -100,12 +105,11 @@ export function AgentSelector({
           ) : (
             <AtSign aria-hidden="true" className="h-4 w-4" />
           )}
+          {/* Named from content, not aria-label, so the accessible name contains the visible
+              text verbatim (WCAG 2.5.3 Label in Name); the avatars stay decorative. */}
           <span className="truncate">
-            {selectedAgents.length === 0
-              ? t("agentSelector.selectAgents")
-              : selectedAgents.length === 1
-                ? selectedAgents[0].name
-                : t("agentSelector.agentsSelected", { count: selectedAgents.length })}
+            <span className="sr-only">{t("agentSelector.labelPrefix")}</span>
+            {triggerText}
           </span>
         </Button>
       </DropdownMenuTrigger>

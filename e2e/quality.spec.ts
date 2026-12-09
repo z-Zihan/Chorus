@@ -645,6 +645,18 @@ test("group A2A and export menus expose named keyboard actions", async ({ page }
   await expect(page.getByRole("menuitem", { name: "导出为 JSON" })).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(exportTrigger).toBeFocused();
+
+  // The Agent selector's accessible name must contain its visible text (WCAG 2.5.3).
+  const selector = page.getByRole("button", { name: /^选择 Agent：\s?选择 Agents$/u });
+  await expect(selector).toContainText("选择 Agents");
+  await selector.click();
+  await page.getByRole("menuitemcheckbox", { name: /Fixture Codex/ }).click();
+  await page.keyboard.press("Escape");
+  const selectedTrigger = page.getByRole("button", { name: /^选择 Agent：\s?Fixture Codex$/u });
+  await expect(selectedTrigger).toContainText("Fixture Codex");
+
+  // Gate the whole group view, composer included.
+  await expectNoSeriousAxeViolations(page);
 });
 
 test("group collaboration status strip is named, compact and passes the axe gate", async ({
@@ -660,9 +672,7 @@ test("group collaboration status strip is named, compact and passes the axe gate
   await expect(strip.getByRole("status")).toContainText("参与方：Fixture Claude, Fixture Codex");
   await expect(strip.getByRole("status")).toContainText("第 2/12 轮");
   await expect(strip.getByRole("timer", { name: /^已用时 1:0\d$/u })).toBeVisible();
-  // Scoped to the strip: the group view's composer has a separate, pre-existing
-  // label-content-name-mismatch on the Agent selector button.
-  await expectNoSeriousAxeViolations(page, '[data-testid="collaboration-status-strip"]');
+  await expectNoSeriousAxeViolations(page);
 
   // Switching to a conversation without a run hides the strip.
   await page.getByRole("button", { name: /^Fixture DM/ }).click();
