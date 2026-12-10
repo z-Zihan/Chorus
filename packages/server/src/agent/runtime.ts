@@ -65,7 +65,48 @@ interface CollaborationRun extends CollaborationRunState {
   timeoutNotified: boolean;
   /** Observation-only bookkeeping for the status snapshot; never read by execution. */
   calls: CollaborationCallRecord[];
+  /** Observation-only: every mention hop of the run, in the order it was attempted. */
+  hops: CollaborationHop[];
+  /** The run-stop notices already written, kept so run end can extend them. */
+  limitNotice?: Message;
+  timeoutNotice?: Message;
 }
+
+export type UnansweredHopReason = "timeout" | "cancelled" | "blocked" | "round_limit" | "error";
+
+/**
+ * One mention forward from an Agent's reply to another Agent. `interrupted`
+ * means the run was aborted before the target answered; whether that reads
+ * as a timeout or a cancellation is only known once the run ends.
+ */
+interface CollaborationHop {
+  fromAgentId: string;
+  toAgentId: string;
+  parentMessageId?: string;
+  /** The collaboration round the forward consumed (set once forwarded). */
+  round?: number;
+  outcome:
+    | "pending"
+    | "answered"
+    | "untracked"
+    | "interrupted"
+    | Exclude<UnansweredHopReason, "timeout" | "cancelled">;
+}
+
+export interface UnansweredHop {
+  fromAgentId: string;
+  toAgentId: string;
+  parentMessageId?: string;
+  reason: UnansweredHopReason;
+}
+
+const UNANSWERED_HOP_REASON_TEXT: Record<UnansweredHopReason, string> = {
+  timeout: "timed out",
+  cancelled: "cancelled",
+  blocked: "blocked by the A2A permission gate",
+  round_limit: "round limit reached",
+  error: "failed",
+};
 
 export class AgentRuntime {
   private readonly controllers = new Map<string, AbortController>();
@@ -509,7 +550,13 @@ export class AgentRuntime {
       return;
     }
 
-    if (collaborationRun && collaborationRun.controller.signal.aborted) return;
+    const hop = collaborationRun
+      ? this.recordCollaborationHop(collaborationRun, fromAgentId, toAgentId, parentMessageId)
+      : undefined;
+    if (collaborationRun && collaborationRun.controller.signal.aborted) {
+      if (hop) hop.outcome = "interrupted";
+      return;
+    }
 
     // The conversation's A2A permission gate applies to mention forwarding too:
     // previously only A2A_CALL (via the bus) checked it, so `deny`/`confirm`
@@ -531,6 +578,7 @@ export class AgentRuntime {
       // Surface the dropped hop in the conversation; a user-initiated stop is
       // already visible, so only policy outcomes get a notice.
       if (authorization.reason !== "cancelled" && !collaborationRun?.controller.signal.aborted) {
+        if (hop) hop.outcome = "blocked";
         this.publishBlockedAgentRoute(
           conversationId,
           fromAgentId,
@@ -539,16 +587,20 @@ export class AgentRuntime {
           parentMessageId,
           collaborationRun,
         );
+      } else if (hop) {
+        hop.outcome = "interrupted";
       }
       return;
     }
 
     if (collaborationRun) {
       if (collaborationRun.roundsUsed >= collaborationRun.maxRounds) {
+        if (hop) hop.outcome = "round_limit";
         this.publishCollaborationLimit(collaborationRun);
         return;
       }
       collaborationRun.roundsUsed += 1;
+      if (hop) hop.round = collaborationRun.roundsUsed;
     }
 
     const agentMessage = createMessage({
@@ -583,6 +635,7 @@ export class AgentRuntime {
         })
       : content;
     await this.routeMessageToAgent(conversationId, toAgentId, routedContent, [], collaborationRun);
+    if (collaborationRun && hop) this.resolveForwardedHop(collaborationRun, hop);
   }
 
   cancel(messageId: string): void {
@@ -737,7 +790,19 @@ export class AgentRuntime {
       });
     }
 
-    if (collaborationRun?.controller.signal.aborted) return;
+    if (collaborationRun?.controller.signal.aborted) {
+      // The reply finished but the run stopped before its mentions were
+      // forwarded: those requests never reach their targets.
+      for (const agentMessage of agentMessagesToRoute) {
+        this.recordCollaborationHop(
+          collaborationRun,
+          adapter.id,
+          agentMessage.agentId,
+          reply.id,
+        ).outcome = "interrupted";
+      }
+      return;
+    }
     for (const agentMessage of agentMessagesToRoute) {
       await this.routeAgentMessage(
         reply.conversationId,
@@ -767,6 +832,7 @@ export class AgentRuntime {
       startedAt,
       lastActivityAt: startedAt,
       calls: [],
+      hops: [],
       objective,
       maxRounds: settings.maxRounds,
       callTimeoutMs,
@@ -821,11 +887,122 @@ export class AgentRuntime {
     this.scheduleCollaborationUpdate(run.conversationId);
   }
 
+  private recordCollaborationHop(
+    run: CollaborationRun,
+    fromAgentId: string,
+    toAgentId: string,
+    parentMessageId?: string,
+  ): CollaborationHop {
+    const hop: CollaborationHop = { fromAgentId, toAgentId, parentMessageId, outcome: "pending" };
+    run.hops.push(hop);
+    return hop;
+  }
+
+  /** Read the forwarded hop's outcome off the target's call record. */
+  private resolveForwardedHop(run: CollaborationRun, hop: CollaborationHop): void {
+    const call = run.calls.find(
+      (item) => item.round === hop.round && item.agentId === hop.toAgentId,
+    );
+    if (!call) {
+      // No local invocation: a remote Agent (its outcome is not observed
+      // here) or a local one that was unavailable / failed its preflight.
+      hop.outcome = this.registry.getRemoteAgentHub(hop.toAgentId) ? "untracked" : "error";
+      return;
+    }
+    if (call.state === "done") hop.outcome = "answered";
+    else if (call.state === "cancelled") hop.outcome = "interrupted";
+    else if (call.state !== "running") hop.outcome = "error";
+  }
+
+  private unansweredHops(run: CollaborationRun): UnansweredHop[] {
+    const interruptedReason: UnansweredHopReason =
+      run.stopReason === "task_timeout" ? "timeout" : "cancelled";
+    return run.hops.flatMap((hop): UnansweredHop[] => {
+      if (hop.outcome === "answered" || hop.outcome === "untracked") return [];
+      // A hop left "pending" means its routing threw before an outcome was read.
+      const reason: UnansweredHopReason =
+        hop.outcome === "interrupted" ||
+        (hop.outcome === "pending" && run.controller.signal.aborted)
+          ? interruptedReason
+          : hop.outcome === "pending"
+            ? "error"
+            : hop.outcome;
+      return [
+        {
+          fromAgentId: hop.fromAgentId,
+          toAgentId: hop.toAgentId,
+          ...(hop.parentMessageId ? { parentMessageId: hop.parentMessageId } : {}),
+          reason,
+        },
+      ];
+    });
+  }
+
+  /**
+   * When a run ends at the round limit, the task wall clock, or with a hop the
+   * permission gate refused, tell the initiating Agent's thread which of its
+   * requests never got an answer. The timeout / round-limit notice already
+   * says the run stopped, so the list is attached to it instead of adding a
+   * second notice; only a run stopped by the gate alone gets a new one. A
+   * user-cancelled run writes nothing: the user stopped it and sees that.
+   */
+  private publishUnansweredHops(run: CollaborationRun): void {
+    if (run.stopReason === "cancelled") return;
+    const hops = this.unansweredHops(run);
+    if (hops.length === 0) return;
+    const carrier = run.timeoutNotice ?? run.limitNotice;
+    if (!carrier && !hops.some((hop) => hop.reason === "blocked")) return;
+
+    const name = (agentId: string) => this.registry.get(agentId)?.name ?? agentId;
+    const list = hops
+      .map(
+        (hop) =>
+          `${name(hop.toAgentId)} (asked by ${name(hop.fromAgentId)}): ${UNANSWERED_HOP_REASON_TEXT[hop.reason]}`,
+      )
+      .join("; ");
+    const parentId = hops.find((hop) => hop.parentMessageId)?.parentMessageId;
+
+    if (carrier) {
+      const content = `${carrier.content} Unanswered requests: ${list}.`;
+      const metadata = { ...carrier.metadata, a2aUnansweredHops: hops };
+      this.repository.updateMessage(carrier.id, content, carrier.status, metadata, parentId);
+      this.events.publish(run.conversationId, {
+        type: "message",
+        message: { ...carrier, content, metadata, ...(parentId ? { parentId } : {}) },
+      });
+      return;
+    }
+    const notice = createMessage({
+      conversationId: run.conversationId,
+      fromType: "agent",
+      fromId: "chorus-system",
+      content: `[system] Automatic collaboration ended with unanswered requests: ${list}.`,
+      status: "done",
+      parentId,
+      metadata: {
+        systemNotice: "a2a_unanswered_hops",
+        a2aRunId: run.id,
+        a2aUnansweredHops: hops,
+      },
+    });
+    this.repository.saveMessage(notice);
+    this.events.publish(run.conversationId, { type: "message", message: notice });
+  }
+
   private finishCollaborationRun(run: CollaborationRun): void {
     run.endedAt = Date.now();
     if (run.taskTimeout) clearTimeout(run.taskTimeout);
     this.collaborationRuns.delete(run.id);
     for (const messageId of run.messageIds) this.collaborationRunByMessageId.delete(messageId);
+    // Observation only: a failed notice must never break run teardown.
+    try {
+      this.publishUnansweredHops(run);
+    } catch (error) {
+      logger.warn(
+        { err: error, conversationId: run.conversationId, runId: run.id },
+        "Failed to publish unanswered collaboration hops",
+      );
+    }
     // Always push the post-run status right away (not throttled): it is what
     // lets clients hide the run, so it must never be lost to coalescing.
     this.flushCollaborationUpdate(run.conversationId);
@@ -885,6 +1062,7 @@ export class AgentRuntime {
       },
     });
     this.repository.saveMessage(notice);
+    run.limitNotice = notice;
     this.events.publish(run.conversationId, { type: "message", message: notice });
     logger.warn(
       {
@@ -954,6 +1132,7 @@ export class AgentRuntime {
       },
     });
     this.repository.saveMessage(notice);
+    run.timeoutNotice = notice;
     this.events.publish(run.conversationId, { type: "message", message: notice });
     logger.warn(
       {

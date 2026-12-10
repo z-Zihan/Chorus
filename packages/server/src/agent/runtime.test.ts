@@ -291,7 +291,8 @@ describe("AgentRuntime A2A permissions", () => {
     expect(messages).toContainEqual(
       expect.objectContaining({
         fromId: "chorus-system",
-        content: "[system] Automatic collaboration stopped at the 4-round limit.",
+        content:
+          "[system] Automatic collaboration stopped at the 4-round limit. Unanswered requests: Callee (asked by Caller): round limit reached.",
         metadata: expect.objectContaining({
           systemNotice: "a2a_round_limit",
           a2aRound: 4,
@@ -651,5 +652,341 @@ describe("AgentRuntime A2A permissions", () => {
         status: "done",
       }),
     );
+  });
+});
+
+describe("AgentRuntime unanswered collaboration hops", () => {
+  let database: DatabaseContext;
+  let repository: Repository;
+  let registry: AgentRegistry;
+  let runtime: AgentRuntime;
+  let events: EventHub;
+  let conversationId: string;
+
+  beforeEach(async () => {
+    database = createDatabase(":memory:");
+    repository = new Repository(database);
+    await repository.getOrCreateLocalUser("Test User");
+    registry = new AgentRegistry(repository);
+    await registry.initialize([
+      ...config.agents,
+      { id: "third", name: "Third", type: "mock", config: { delayMs: 0 } },
+    ]);
+    events = new EventHub();
+    runtime = new AgentRuntime(repository, registry, events, config);
+    conversationId = repository.createConversation("Hop test", "group", [
+      "caller",
+      "callee",
+      "third",
+    ]).id;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    database.sqlite.close();
+  });
+
+  function adapter(id: string) {
+    const found = registry.getAdapter(id);
+    if (!found) throw new Error(`Missing test adapter ${id}`);
+    return found;
+  }
+
+  function reply(id: string, content: string) {
+    vi.spyOn(adapter(id), "handleMessage").mockImplementation(async function* () {
+      yield { type: "text", content };
+      yield { type: "done", content: "" };
+    });
+  }
+
+  function hang(id: string) {
+    vi.spyOn(adapter(id), "handleMessage").mockImplementation(async function* (_message, context) {
+      yield { type: "text", content: "working" };
+      await new Promise<never>((_, reject) => {
+        context.signal?.addEventListener("abort", () => reject(context.signal?.reason), {
+          once: true,
+        });
+      });
+    });
+  }
+
+  function systemNotices() {
+    return repository
+      .listAllMessages(conversationId)
+      .filter((message) => message.fromId === "chorus-system");
+  }
+
+  function noticesListingHops() {
+    return systemNotices().filter((message) => message.metadata?.a2aUnansweredHops);
+  }
+
+  function replyOf(agentId: string) {
+    const found = repository
+      .listAllMessages(conversationId)
+      .find((message) => message.fromId === agentId && message.toType === "user");
+    if (!found) throw new Error(`Missing reply from ${agentId}`);
+    return found;
+  }
+
+  it("attaches the unanswered list to the round-limit notice instead of adding another", async () => {
+    runtime.setA2ACollaborationSettings({ maxRounds: 1 });
+    reply("caller", "@Callee check the schema");
+    reply("callee", "Looks fine. @Third confirm the index");
+
+    await runtime.handleUserMessage(conversationId, "Verify the migration", [], "caller");
+
+    const notices = systemNotices();
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toEqual(
+      expect.objectContaining({
+        parentId: replyOf("callee").id,
+        content:
+          "[system] Automatic collaboration stopped at the 1-round limit. Unanswered requests: Third (asked by Callee): round limit reached.",
+        metadata: expect.objectContaining({
+          systemNotice: "a2a_round_limit",
+          a2aRunId: expect.any(String),
+          a2aUnansweredHops: [
+            {
+              fromAgentId: "callee",
+              toAgentId: "third",
+              parentMessageId: replyOf("callee").id,
+              reason: "round_limit",
+            },
+          ],
+        }),
+      }),
+    );
+    expect(notices[0]?.content).not.toContain("confirm the index");
+  });
+
+  it("re-publishes the extended notice under the same message id", async () => {
+    runtime.setA2ACollaborationSettings({ maxRounds: 1 });
+    reply("caller", "@Callee check the schema");
+    reply("callee", "@Third confirm the index");
+    const publish = vi.spyOn(events, "publish");
+
+    await runtime.handleUserMessage(conversationId, "Verify the migration", [], "caller");
+
+    const noticeEvents = publish.mock.calls
+      .map((call) => call[1])
+      .flatMap((event) =>
+        event.type === "message" && event.message.fromId === "chorus-system" ? [event.message] : [],
+      );
+    expect(noticeEvents).toHaveLength(2);
+    expect(noticeEvents[0]?.id).toBe(noticeEvents[1]?.id);
+    expect(noticeEvents[0]?.metadata?.a2aUnansweredHops).toBeUndefined();
+    expect(noticeEvents[1]?.metadata?.a2aUnansweredHops).toHaveLength(1);
+  });
+
+  it("lists a hop cut off by the task wall clock as timed out on the timeout notice", async () => {
+    vi.useFakeTimers();
+    reply("caller", "@Callee run the full test suite");
+    hang("callee");
+
+    const task = runtime.handleUserMessage(conversationId, "Ship it", [], "caller");
+    await vi.advanceTimersByTimeAsync(DEFAULT_A2A_TASK_TIMEOUT_MS);
+    await task;
+
+    const notices = systemNotices();
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toEqual(
+      expect.objectContaining({
+        parentId: replyOf("caller").id,
+        content:
+          "[system] Automatic collaboration stopped after the 20-minute task limit. Unanswered requests: Callee (asked by Caller): timed out.",
+        metadata: expect.objectContaining({
+          systemNotice: "a2a_task_timeout",
+          a2aUnansweredHops: [
+            {
+              fromAgentId: "caller",
+              toAgentId: "callee",
+              parentMessageId: replyOf("caller").id,
+              reason: "timeout",
+            },
+          ],
+        }),
+      }),
+    );
+  });
+
+  it("writes one summary notice for a run whose hop the permission gate blocked", async () => {
+    runtime.setA2APermission(conversationId, "deny");
+    reply("caller", "@Callee please review");
+
+    await runtime.handleUserMessage(conversationId, "Review this", [], "caller");
+
+    const summaries = systemNotices().filter(
+      (message) => message.metadata?.systemNotice === "a2a_unanswered_hops",
+    );
+    expect(summaries).toEqual([
+      expect.objectContaining({
+        parentId: replyOf("caller").id,
+        content:
+          "[system] Automatic collaboration ended with unanswered requests: Callee (asked by Caller): blocked by the A2A permission gate.",
+        metadata: {
+          systemNotice: "a2a_unanswered_hops",
+          a2aRunId: expect.any(String),
+          a2aUnansweredHops: [
+            {
+              fromAgentId: "caller",
+              toAgentId: "callee",
+              parentMessageId: replyOf("caller").id,
+              reason: "blocked",
+            },
+          ],
+        },
+      }),
+    ]);
+    // The per-hop blocked notice is unchanged and still written exactly once.
+    expect(
+      systemNotices().filter((message) => message.metadata?.systemNotice === "a2a_route_blocked"),
+    ).toHaveLength(1);
+  });
+
+  it("writes nothing when every hop was answered", async () => {
+    reply("caller", "@Callee check the schema");
+    reply("callee", "Schema is fine.");
+
+    await runtime.handleUserMessage(conversationId, "Verify the migration", [], "caller");
+
+    expect(systemNotices()).toEqual([]);
+  });
+
+  it("writes nothing when the user cancels the run, even with an unanswered hop", async () => {
+    reply("caller", "@Callee run the full test suite");
+    hang("callee");
+
+    const task = runtime.handleUserMessage(conversationId, "Ship it", [], "caller");
+    let calleeReplyId = "";
+    await vi.waitFor(() => {
+      const active = repository
+        .listAllMessages(conversationId)
+        .find((message) => message.fromId === "callee" && message.status === "thinking");
+      if (!active) throw new Error("Callee not running yet");
+      calleeReplyId = active.id;
+    });
+    runtime.cancel(calleeReplyId);
+    await task;
+
+    expect(noticesListingHops()).toEqual([]);
+    expect(systemNotices()).toEqual([]);
+  });
+
+  it("does not extend an earlier round-limit notice when the user then cancels the run", async () => {
+    runtime.setA2APermission(conversationId, "confirm");
+    runtime.setA2ACollaborationSettings({ maxRounds: 1 });
+    reply("caller", "@Callee check the schema\n@Third check the index");
+    reply("callee", "@Caller the schema needs a default");
+    const publish = vi.spyOn(events, "publish");
+    const seen = new Set<string>();
+    const nextConfirmation = async () => {
+      let threadId = "";
+      await vi.waitFor(() => {
+        const event = publish.mock.calls
+          .map((call) => call[1] as { type: string; threadId?: string })
+          .find(
+            (item) =>
+              item.type === "a2a_confirmation_required" &&
+              item.threadId !== undefined &&
+              !seen.has(item.threadId),
+          );
+        if (!event?.threadId) throw new Error("No pending confirmation");
+        threadId = event.threadId;
+      });
+      seen.add(threadId);
+      return threadId;
+    };
+
+    const task = runtime.handleUserMessage(conversationId, "Verify", [], "caller");
+    runtime.confirmA2A(await nextConfirmation(), true); // Caller -> Callee (round 1)
+    runtime.confirmA2A(await nextConfirmation(), true); // Callee -> Caller: round limit
+    await nextConfirmation(); // Caller -> Third: left pending, then the user stops the run
+    runtime.cancel(replyOf("caller").id);
+    await task;
+
+    const notices = systemNotices();
+    expect(notices).toEqual([
+      expect.objectContaining({
+        content: "[system] Automatic collaboration stopped at the 1-round limit.",
+        metadata: expect.objectContaining({ systemNotice: "a2a_round_limit" }),
+      }),
+    ]);
+    expect(noticesListingHops()).toEqual([]);
+  });
+
+  it("lists every unanswered hop in the order the hops were attempted", async () => {
+    runtime.setA2ACollaborationSettings({ maxRounds: 1 });
+    reply("caller", "@Callee check the schema\n@Third check the index");
+    reply("callee", "@Caller the schema needs a default");
+
+    await runtime.handleUserMessage(conversationId, "Verify the migration", [], "caller");
+
+    const [notice] = noticesListingHops();
+    expect(notice?.metadata?.a2aUnansweredHops).toEqual([
+      expect.objectContaining({
+        fromAgentId: "callee",
+        toAgentId: "caller",
+        reason: "round_limit",
+      }),
+      expect.objectContaining({ fromAgentId: "caller", toAgentId: "third", reason: "round_limit" }),
+    ]);
+    expect(notice?.content).toContain(
+      "Unanswered requests: Caller (asked by Callee): round limit reached; Third (asked by Caller): round limit reached.",
+    );
+    expect(notice?.parentId).toBe(replyOf("callee").id);
+  });
+
+  it("lists a delegated call that failed alongside a blocked hop", async () => {
+    runtime.setA2APermission(conversationId, "confirm");
+    reply("caller", "@Callee check the schema\n@Third check the index");
+    vi.spyOn(adapter("callee"), "handleMessage").mockImplementation(async function* () {
+      yield { type: "text", content: "" };
+      throw new Error("callee crashed");
+    });
+    const publish = vi.spyOn(events, "publish");
+
+    const task = runtime.handleUserMessage(conversationId, "Verify", [], "caller");
+    const confirmations = new Set<string>();
+    const approveNext = async (approved: boolean) => {
+      let threadId = "";
+      await vi.waitFor(() => {
+        const event = publish.mock.calls
+          .map((call) => call[1] as { type: string; threadId?: string })
+          .find(
+            (item) =>
+              item.type === "a2a_confirmation_required" &&
+              item.threadId &&
+              !confirmations.has(item.threadId),
+          );
+        if (!event?.threadId) throw new Error("No pending confirmation");
+        threadId = event.threadId;
+      });
+      confirmations.add(threadId);
+      runtime.confirmA2A(threadId, approved);
+    };
+    await approveNext(true);
+    await approveNext(false);
+    await task;
+
+    const [notice] = noticesListingHops();
+    expect(notice?.metadata?.a2aUnansweredHops).toEqual([
+      expect.objectContaining({ toAgentId: "callee", reason: "error" }),
+      expect.objectContaining({ toAgentId: "third", reason: "blocked" }),
+    ]);
+  });
+
+  it("still ends the run when writing the unanswered-hops notice fails", async () => {
+    runtime.setA2APermission(conversationId, "deny");
+    reply("caller", "@Callee please review");
+    const save = repository.saveMessage.bind(repository);
+    vi.spyOn(repository, "saveMessage").mockImplementation((message) => {
+      if (message.metadata?.systemNotice === "a2a_unanswered_hops") throw new Error("disk full");
+      return save(message);
+    });
+
+    await expect(
+      runtime.handleUserMessage(conversationId, "Review this", [], "caller"),
+    ).resolves.toBeUndefined();
+    expect(runtime.getCollaborationStatus(conversationId).active).toBe(false);
   });
 });

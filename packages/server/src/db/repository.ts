@@ -1181,6 +1181,7 @@ export class Repository {
     content: string,
     status: MessageStatus,
     metadata?: Message["metadata"],
+    parentId?: string,
   ): void {
     this.context.db
       .update(messages)
@@ -1188,6 +1189,7 @@ export class Repository {
         content,
         status,
         metadata: metadata ? JSON.stringify(metadata) : null,
+        ...(parentId !== undefined ? { parentId } : {}),
       })
       .where(eq(messages.id, id))
       .run();
