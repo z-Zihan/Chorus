@@ -46,6 +46,27 @@
   "a2aCancelled": "A2A 调用已取消",
   "a2aRoundLimitReached": "自动协作已达到 {{count}} 轮上限并停止。你可以调整任务要求后重新发送，或在设置中修改上限。",
   "a2aTaskTimeoutReached": "自动协作已达到 {{count}} 分钟总时限并停止。请缩小任务范围后重新发送。",
+  "a2aUnansweredHops": {
+    "summary": "自动协作已结束，有请求未得到回答。",
+    "title": "未得到回答的请求",
+    "item": "{{target}}（由 {{from}} 发起）— {{reason}}",
+    "reason": {
+      "timeout": "超时",
+      "cancelled": "被取消",
+      "blocked": "被权限闸拦下",
+      "round_limit": "轮次用尽",
+      "error": "出错"
+    }
+  },
+  "a2aRouteBlocked": {
+    "message": "发给 {{to}} 的请求被拦下：{{reason}}。",
+    "withSender": "{{from}} 发给 {{to}} 的请求被拦下：{{reason}}。",
+    "reason": {
+      "denied": "此会话已关闭 Agent 间消息",
+      "rejected": "转发未获批准",
+      "expired": "审批请求已过期"
+    }
+  },
   "collaborationStatus": {
     "label": "Agent 协作进行中",
     "participants": "参与方：{{names}}",
