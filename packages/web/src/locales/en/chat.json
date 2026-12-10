@@ -72,6 +72,8 @@
     "participants": "Participants: {{names}}",
     "round": "Round {{used}}/{{max}}",
     "elapsed": "Elapsed time {{time}}",
+    "stop": "Stop collaboration",
+    "stopPending": "Stopping…",
     "stopping": {
       "cancelled": "Stopping: cancelled",
       "task_timeout": "Stopping: time limit reached",

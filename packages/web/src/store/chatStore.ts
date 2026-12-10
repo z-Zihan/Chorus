@@ -95,6 +95,12 @@ interface ChatState {
   applyCollaborationStatus: (status: CollaborationStatus) => void;
   /** Initial snapshot when a conversation opens; a newer pushed update wins. */
   fetchCollaborationStatus: (conversationId: string) => Promise<void>;
+  /**
+   * Ask the server to stop a collaboration run via the existing `cancel`
+   * event, keyed by the run's root user message id. Fire-and-forget: the
+   * status strip changes only when the server pushes `a2a_run_update`.
+   */
+  stopCollaboration: (rootMessageId: string) => void;
   setWebSocketSend: (send: WebSocketSend | null) => void;
   createConversation: (
     title?: string,
@@ -592,6 +598,10 @@ export const useChatStore = create<ChatState>((set, get) => {
         // Best effort: the strip simply stays hidden until the next push.
         logger.warn("Failed to load collaboration status", error);
       }
+    },
+
+    stopCollaboration: (rootMessageId) => {
+      get().webSocketSend?.({ type: "cancel", messageId: rootMessageId });
     },
 
     setWebSocketSend: (webSocketSend) => set({ webSocketSend }),

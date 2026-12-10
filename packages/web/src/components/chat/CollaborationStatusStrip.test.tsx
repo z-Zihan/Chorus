@@ -1,8 +1,12 @@
 import type { Agent, CollaborationStatus } from "@chorus/shared";
 import { renderToStaticMarkup } from "react-dom/server";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
-import { CollaborationStatusStrip, formatCollaborationElapsed } from "./CollaborationStatusStrip";
+import {
+  CollaborationStatusStrip,
+  CollaborationStopButton,
+  formatCollaborationElapsed,
+} from "./CollaborationStatusStrip";
 
 const agents = [
   { id: "agent-claude", name: "Claude" },
@@ -35,10 +39,21 @@ function status(overrides: Partial<CollaborationStatus["runs"][number]> = {}): C
   };
 }
 
-function render(value: CollaborationStatus | null) {
+function render(value: CollaborationStatus | null, onStop?: (messageId: string) => void) {
   return renderToStaticMarkup(
-    <CollaborationStatusStrip status={value} receivedAt={Date.now()} agents={agents} />,
+    <CollaborationStatusStrip
+      status={value}
+      receivedAt={Date.now()}
+      agents={agents}
+      onStop={onStop}
+    />,
   );
+}
+
+/** The stop button's opening tag and its text (= its accessible name: no aria-label). */
+function stopButton(html: string) {
+  const [, tag = "", text = ""] = /(<button[^>]*>)([^<]*)<\/button>/u.exec(html) ?? [];
+  return { tag, text };
 }
 
 describe("CollaborationStatusStrip", () => {
@@ -100,6 +115,48 @@ describe("CollaborationStatusStrip", () => {
     expect(html).toContain("第 2/12 轮");
     expect(html).toContain("已用时 1:05");
     expect(html).toContain("正在停止：已达时间上限");
+  });
+
+  it("offers a named stop button only when a stop handler is wired", () => {
+    expect(render(status())).not.toContain("<button");
+
+    const { tag, text } = stopButton(render(status(), () => {}));
+    expect(text).toBe("Stop collaboration");
+    expect(tag).toContain('type="button"');
+    expect(tag).not.toContain("aria-label");
+    expect(tag).not.toContain(' disabled=""');
+    // Clickable through the pointer-events-none overlay, and no taller than the h-8 pill.
+    expect(tag).toContain("pointer-events-auto");
+    expect(tag).toContain("h-6");
+  });
+
+  it("disables the button and says so while the run is stopping", () => {
+    const { tag, text } = stopButton(
+      render(status({ state: "stopping", stopReason: "cancelled" }), () => {}),
+    );
+    expect(text).toBe("Stopping…");
+    expect(tag).toContain(' disabled=""');
+  });
+
+  it("calls the stop handler on click, but not while stopping", () => {
+    const onStop = vi.fn();
+    CollaborationStopButton({ stopping: false, label: "Stop", onStop }).props.onClick();
+    expect(onStop).toHaveBeenCalledTimes(1);
+
+    const disabled = CollaborationStopButton({ stopping: true, label: "Stopping", onStop });
+    expect(disabled.props.disabled).toBe(true);
+    expect(disabled.props.onClick).toBeUndefined();
+  });
+
+  it("has Chinese stop copy", async () => {
+    await i18n.changeLanguage("zh-CN");
+    const idle = stopButton(render(status(), () => {}));
+    const stopping = stopButton(render(status({ state: "stopping" }), () => {}));
+    await i18n.changeLanguage("en");
+
+    expect(idle.text).toBe("停止协作");
+    expect(stopping.text).toBe("正在停止…");
+    expect(stopping.tag).toContain(' disabled=""');
   });
 
   it("formats elapsed time compactly", () => {

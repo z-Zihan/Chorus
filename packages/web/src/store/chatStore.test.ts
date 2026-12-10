@@ -782,6 +782,24 @@ describe("A2A threads", () => {
   });
 });
 
+describe("stopCollaboration", () => {
+  it("sends the existing cancel event for the run's root message without touching state", () => {
+    const send = vi.fn(() => true);
+    store().setWebSocketSend(send);
+    const before = store().collaborationStatus;
+
+    store().stopCollaboration("m-user");
+
+    expect(send).toHaveBeenCalledWith({ type: "cancel", messageId: "m-user" });
+    // No optimistic change: the strip follows the next a2a_run_update push.
+    expect(store().collaborationStatus).toBe(before);
+  });
+
+  it("is a no-op without a socket", () => {
+    expect(() => store().stopCollaboration("m-user")).not.toThrow();
+  });
+});
+
 describe("A2A confirmations", () => {
   const confirmation = (threadId: string, message = "m") => ({
     threadId,
