@@ -72,6 +72,8 @@
     "participants": "参与方：{{names}}",
     "round": "第 {{used}}/{{max}} 轮",
     "elapsed": "已用时 {{time}}",
+    "stop": "停止协作",
+    "stopPending": "正在停止…",
     "stopping": {
       "cancelled": "正在停止：已取消",
       "task_timeout": "正在停止：已达时间上限",

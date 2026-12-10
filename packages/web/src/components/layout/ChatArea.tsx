@@ -58,6 +58,7 @@ export function ChatArea() {
   const collaborationStatus = useChatStore((s) => s.collaborationStatus);
   const collaborationReceivedAt = useChatStore((s) => s.collaborationReceivedAt);
   const fetchCollaborationStatus = useChatStore((s) => s.fetchCollaborationStatus);
+  const stopCollaboration = useChatStore((s) => s.stopCollaboration);
   const openSidebar = useUIStore((s) => s.openSidebar);
   const hubConnectionState = useHubStore((s) => s.hubConnectionState);
   const [confirmationSubmitting, setConfirmationSubmitting] = useState(false);
@@ -433,6 +434,7 @@ export function ChatArea() {
           status={collaborationStatus}
           receivedAt={collaborationReceivedAt}
           agents={agents}
+          onStop={stopCollaboration}
         />
         <MessageList />
       </div>

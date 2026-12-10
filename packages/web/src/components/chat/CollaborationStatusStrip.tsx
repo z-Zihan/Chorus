@@ -18,6 +18,36 @@ interface CollaborationStatusStripProps {
   /** Local time the snapshot arrived; elapsed time ticks from here without requests. */
   receivedAt: number;
   agents: Agent[];
+  /**
+   * Stop the shown run. Receives the run's root user message id, which the
+   * existing `cancel` WebSocket event resolves to the whole collaboration run.
+   * Fire-and-forget: the strip follows the next `a2a_run_update` push.
+   */
+  onStop?: (messageId: string) => void;
+}
+
+interface CollaborationStopButtonProps {
+  stopping: boolean;
+  label: string;
+  onStop: () => void;
+}
+
+/**
+ * Fits inside the strip's fixed h-8 pill (h-6 target, the WCAG 2.5.8 minimum)
+ * so adding it never makes the overlay taller. While the run is stopping the
+ * button is disabled and its visible text, also its accessible name, says so.
+ */
+export function CollaborationStopButton({ stopping, label, onStop }: CollaborationStopButtonProps) {
+  return (
+    <button
+      type="button"
+      disabled={stopping}
+      onClick={stopping ? undefined : onStop}
+      className="pointer-events-auto -mr-1.5 inline-flex h-6 shrink-0 items-center whitespace-nowrap rounded-full border border-[var(--border-subtle)] px-2.5 text-xs font-medium text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-color)] disabled:cursor-not-allowed disabled:opacity-60 disabled:hover:bg-transparent"
+    >
+      {label}
+    </button>
+  );
 }
 
 /**
@@ -30,6 +60,7 @@ export function CollaborationStatusStrip({
   status,
   receivedAt,
   agents,
+  onStop,
 }: CollaborationStatusStripProps) {
   const { t } = useTranslation("chat");
   // Several runs can overlap (one per user message); show the newest.
@@ -94,6 +125,13 @@ export function CollaborationStatusStrip({
         >
           {elapsed}
         </span>
+        {onStop && (
+          <CollaborationStopButton
+            stopping={stopping}
+            label={t(stopping ? "collaborationStatus.stopPending" : "collaborationStatus.stop")}
+            onStop={() => onStop(run.initiator.messageId)}
+          />
+        )}
       </div>
     </div>
   );

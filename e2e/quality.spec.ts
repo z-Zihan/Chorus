@@ -13,6 +13,8 @@ interface FixtureState {
   dmConversationAttempts: number;
   a2aMaxRounds: number;
   a2aCallTimeoutMinutes: number;
+  /** Set once the fixture backend has stopped the collaboration run. */
+  collaborationStopped: boolean;
 }
 
 const fixtureStates = new WeakMap<Page, FixtureState>();
@@ -146,6 +148,7 @@ async function installApiFixture(page: Page) {
     dmConversationAttempts: 0,
     a2aMaxRounds: 12,
     a2aCallTimeoutMinutes: 5,
+    collaborationStopped: false,
   };
   fixtureStates.set(page, fixtureState);
   await page.addInitScript(() => {
@@ -229,7 +232,11 @@ async function installApiFixture(page: Page) {
     const a2aStatus = /^\/conversations\/([^/]+)\/a2a-status$/u.exec(path);
     if (a2aStatus) {
       const conversationId = a2aStatus[1];
-      if (fixtureState.mode !== "collaboration-active" || conversationId !== "fixture-group") {
+      if (
+        fixtureState.mode !== "collaboration-active" ||
+        fixtureState.collaborationStopped ||
+        conversationId !== "fixture-group"
+      ) {
         return json(route, { conversationId, active: false, runs: [] });
       }
       const startedAt = Date.now() - 65_000;
@@ -663,6 +670,32 @@ test("group collaboration status strip is named, compact and passes the axe gate
   page,
 }) => {
   setFixtureMode(page, "collaboration-active");
+  const fixtureState = fixtureStates.get(page);
+  if (!fixtureState) throw new Error("API fixture must be installed");
+  // Stand in for the server's WebSocket: record client events and push
+  // a2a_run_update snapshots the way the runtime does after a cancel.
+  const clientEvents: Array<{ type: string; messageId?: string }> = [];
+  let pushRunUpdate: (status: object) => void = () => {
+    throw new Error("WebSocket not connected");
+  };
+  await page.routeWebSocket(
+    (url) => url.pathname === "/ws",
+    (ws) => {
+      pushRunUpdate = (status) =>
+        ws.send(
+          JSON.stringify({
+            type: "a2a_run_update",
+            eventId: `fixture-run-update-${clientEvents.length}`,
+            conversationId: "fixture-group",
+            status,
+          }),
+        );
+      ws.onMessage((raw) => {
+        const event = JSON.parse(String(raw)) as { type: string; messageId?: string };
+        if (event.type !== "ping") clientEvents.push(event);
+      });
+    },
+  );
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.goto("/");
   await page.getByRole("button", { name: /^Fixture Group 不到/ }).click();
@@ -672,9 +705,52 @@ test("group collaboration status strip is named, compact and passes the axe gate
   await expect(strip.getByRole("status")).toContainText("参与方：Fixture Claude, Fixture Codex");
   await expect(strip.getByRole("status")).toContainText("第 2/12 轮");
   await expect(strip.getByRole("timer", { name: /^已用时 1:0\d$/u })).toBeVisible();
+  const stopButton = strip.getByRole("button", { name: "停止协作" });
+  await expect(stopButton).toBeEnabled();
+  // The button fits inside the strip: it stays one compact row.
+  const stripBox = await strip.boundingBox();
+  expect(stripBox?.height).toBeLessThanOrEqual(32);
   await expectNoSeriousAxeViolations(page);
 
-  // Switching to a conversation without a run hides the strip.
-  await page.getByRole("button", { name: /^Fixture DM/ }).click();
+  // Switching to a conversation without a run hides the strip. (The DM row's
+  // name starts with its avatar initials; /^Fixture DM/ is its actions menu.)
+  await page.getByRole("button", { name: /Fixture DM 不到/ }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "Fixture DM" })).toBeVisible();
+  await expect(page.getByRole("group", { name: "Agent 协作进行中" })).toHaveCount(0);
+
+  // Back in the group, stop the run: the existing cancel event goes out for the
+  // run's root user message, and the strip follows the server's pushes only.
+  await page.getByRole("button", { name: /^Fixture Group 不到/ }).click();
+  await expect(stopButton).toBeEnabled();
+  await stopButton.click();
+  await expect
+    .poll(() => clientEvents.filter((event) => event.type === "cancel"))
+    .toEqual([{ type: "cancel", messageId: "fixture-user-msg" }]);
+  await expect(strip).toBeVisible();
+
+  const stoppingRun = {
+    runId: "fixture-run",
+    state: "stopping",
+    stopReason: "cancelled",
+    initiator: { type: "user", messageId: "fixture-user-msg", agentIds: ["fixture-claude"] },
+    participants: ["fixture-claude", "fixture-codex"],
+    rounds: { used: 2, max: 12, remaining: 10, limitReached: false },
+    time: {
+      startedAt: Date.now() - 66_000,
+      elapsedMs: 66_000,
+      limitMs: 1_200_000,
+      remainingMs: 1_134_000,
+      callTimeoutMs: 300_000,
+    },
+    calls: [],
+    lastActivityAt: Date.now(),
+  };
+  pushRunUpdate({ conversationId: "fixture-group", active: true, runs: [stoppingRun] });
+  const stoppingButton = strip.getByRole("button", { name: "正在停止…" });
+  await expect(stoppingButton).toBeDisabled();
+  await expectNoSeriousAxeViolations(page);
+
+  fixtureState.collaborationStopped = true;
+  pushRunUpdate({ conversationId: "fixture-group", active: false, runs: [] });
   await expect(page.getByRole("group", { name: "Agent 协作进行中" })).toHaveCount(0);
 });
