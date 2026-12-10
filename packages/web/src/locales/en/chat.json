@@ -46,6 +46,27 @@
   "a2aCancelled": "A2A call cancelled",
   "a2aRoundLimitReached": "Automatic collaboration stopped at the {{count}}-round limit. Refine and resend the task, or change the limit in Settings.",
   "a2aTaskTimeoutReached": "Automatic collaboration stopped at the {{count}}-minute task limit. Narrow the task and resend it.",
+  "a2aUnansweredHops": {
+    "summary": "Automatic collaboration ended with unanswered requests.",
+    "title": "Unanswered requests",
+    "item": "{{target}} (asked by {{from}}) — {{reason}}",
+    "reason": {
+      "timeout": "timed out",
+      "cancelled": "cancelled",
+      "blocked": "blocked by the A2A permission gate",
+      "round_limit": "round limit reached",
+      "error": "failed with an error"
+    }
+  },
+  "a2aRouteBlocked": {
+    "message": "The request to {{to}} was blocked: {{reason}}.",
+    "withSender": "{{from}}'s request to {{to}} was blocked: {{reason}}.",
+    "reason": {
+      "denied": "agent-to-agent messaging is disabled for this conversation",
+      "rejected": "the forward was not approved",
+      "expired": "the approval request expired"
+    }
+  },
   "collaborationStatus": {
     "label": "Agent collaboration in progress",
     "participants": "Participants: {{names}}",
