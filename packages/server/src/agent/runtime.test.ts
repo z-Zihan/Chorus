@@ -1,6 +1,8 @@
 import type { AppConfig } from "@chorus/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDatabase, type DatabaseContext } from "../db";
+import type { HubMessageRouter } from "../hub/message-router";
+import type { RelayClient } from "../hub/relay-client";
 import { Repository } from "../db/repository";
 import { EventHub, type ServerEventPayload } from "../ws/events";
 import { AgentRegistry } from "./registry";
@@ -988,5 +990,212 @@ describe("AgentRuntime unanswered collaboration hops", () => {
       runtime.handleUserMessage(conversationId, "Review this", [], "caller"),
     ).resolves.toBeUndefined();
     expect(runtime.getCollaborationStatus(conversationId).active).toBe(false);
+  });
+});
+
+describe("AgentRuntime remote-hub collaboration calls", () => {
+  let database: DatabaseContext;
+  let repository: Repository;
+  let registry: AgentRegistry;
+  let runtime: AgentRuntime;
+  let events: EventHub;
+  let conversationId: string;
+  let remoteId: string;
+  let callRemoteAgent: ReturnType<typeof vi.fn<HubMessageRouter["callRemoteAgent"]>>;
+
+  beforeEach(async () => {
+    database = createDatabase(":memory:");
+    repository = new Repository(database);
+    await repository.getOrCreateLocalUser("Test User");
+    registry = new AgentRegistry(repository);
+    await registry.initialize([
+      ...config.agents,
+      { id: "third", name: "Third", type: "mock", config: { delayMs: 0 } },
+    ]);
+    // Mirrors what directory sync does for a paired Hub's Agent.
+    remoteId = registry.getRemoteAgentId("hub-remote", "reviewer");
+    repository.upsertAgent({
+      id: remoteId,
+      name: "Reviewer",
+      description: "",
+      type: "mock",
+      config: {},
+      source: "user",
+      managed: false,
+      customizedFields: [],
+      disabled: false,
+      ownerType: "remote",
+      homeHubId: "hub-remote",
+    });
+    registry.registerRemoteAgent("reviewer", "hub-remote", "Reviewer");
+    events = new EventHub();
+    // The bus only routes across Hubs while the relay is connected.
+    runtime = new AgentRuntime(repository, registry, events, config, {
+      state: "connected",
+    } as unknown as RelayClient);
+    // Fake cross-Hub transport: the real HubMessageRouter is replaced the same
+    // way the bus tests do it, so the runtime's own remote path still runs.
+    callRemoteAgent = vi.fn<HubMessageRouter["callRemoteAgent"]>();
+    runtime.setHubMessageRouter({ callRemoteAgent } as unknown as HubMessageRouter);
+    conversationId = repository.createConversation("Remote hop test", "group", [
+      "caller",
+      "callee",
+      "third",
+      remoteId,
+    ]).id;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    database.sqlite.close();
+  });
+
+  function adapter(id: string) {
+    const found = registry.getAdapter(id);
+    if (!found) throw new Error(`Missing test adapter ${id}`);
+    return found;
+  }
+
+  function reply(id: string, content: string) {
+    vi.spyOn(adapter(id), "handleMessage").mockImplementation(async function* () {
+      yield { type: "text", content };
+      yield { type: "done", content: "" };
+    });
+  }
+
+  /** Callee replies (optionally mentioning someone) and captures the run's calls meanwhile. */
+  function captureCallsWhenCalleeRuns(content = "Confirmed.") {
+    const seen: { calls?: Array<[string, number, string]> } = {};
+    vi.spyOn(adapter("callee"), "handleMessage").mockImplementation(async function* () {
+      seen.calls = runtime
+        .getCollaborationStatus(conversationId)
+        .runs[0]?.calls.map((call) => [call.agentId, call.round, call.state]);
+      yield { type: "text", content };
+      yield { type: "done", content: "" };
+    });
+    return seen;
+  }
+
+  function runUpdates(publish: { mock: { calls: unknown[][] } }) {
+    return publish.mock.calls
+      .map((call) => call[1] as ServerEventPayload)
+      .flatMap((event) => (event.type === "a2a_run_update" ? [event] : []));
+  }
+
+  function unansweredNotice() {
+    return repository
+      .listAllMessages(conversationId)
+      .find((message) => message.fromId === "chorus-system" && message.metadata?.a2aUnansweredHops);
+  }
+
+  function replyOf(agentId: string) {
+    const found = repository
+      .listAllMessages(conversationId)
+      .find((message) => message.fromId === agentId && message.toType === "user");
+    if (!found) throw new Error(`Missing reply from ${agentId}`);
+    return found;
+  }
+
+  it("records a successful remote hop as done in the snapshot and in run update pushes", async () => {
+    let release = (_value: string) => {};
+    callRemoteAgent.mockImplementation(
+      () =>
+        new Promise<string>((resolve) => {
+          release = resolve;
+        }),
+    );
+    reply("caller", `@${remoteId} review the schema\n@Callee confirm the index`);
+    const seen = captureCallsWhenCalleeRuns();
+    const publish = vi.spyOn(events, "publish");
+
+    const task = runtime.handleUserMessage(conversationId, "Verify the migration", [], "caller");
+    await vi.waitFor(() => {
+      const pushed = runUpdates(publish).flatMap((update) => update.status.runs[0]?.calls ?? []);
+      expect(pushed).toContainEqual(
+        expect.objectContaining({ agentId: remoteId, round: 1, state: "running" }),
+      );
+    });
+    expect(runtime.getCollaborationStatus(conversationId).runs[0]?.participants).toContain(
+      remoteId,
+    );
+    release("Schema looks right.");
+    await task;
+
+    expect(callRemoteAgent).toHaveBeenCalledTimes(1);
+    expect(seen.calls).toEqual([
+      ["caller", 0, "done"],
+      [remoteId, 1, "done"],
+      ["callee", 2, "running"],
+    ]);
+    expect(replyOf(remoteId)).toMatchObject({ status: "done", content: "Schema looks right." });
+    // An answered remote hop is not an unanswered request.
+    expect(unansweredNotice()).toBeUndefined();
+  });
+
+  it("records a failed remote hop as error and lists it as failed when the run ends", async () => {
+    runtime.setA2ACollaborationSettings({ maxRounds: 2 });
+    callRemoteAgent.mockRejectedValue(new Error("Remote Agent call timed out after 5 minutes"));
+    reply("caller", `@${remoteId} review the schema\n@Callee confirm the index`);
+    const seen = captureCallsWhenCalleeRuns("@Third double-check the rollback");
+
+    await runtime.handleUserMessage(conversationId, "Verify the migration", [], "caller");
+
+    expect(seen.calls).toEqual([
+      ["caller", 0, "done"],
+      [remoteId, 1, "error"],
+      ["callee", 2, "running"],
+    ]);
+    const notice = unansweredNotice();
+    expect(notice?.metadata?.a2aUnansweredHops).toEqual([
+      {
+        fromAgentId: "caller",
+        toAgentId: remoteId,
+        parentMessageId: replyOf("caller").id,
+        reason: "error",
+      },
+      {
+        fromAgentId: "callee",
+        toAgentId: "third",
+        parentMessageId: replyOf("callee").id,
+        reason: "round_limit",
+      },
+    ]);
+    expect(notice?.content).toContain(`${remoteId} (asked by Caller): failed`);
+  });
+
+  it("records a remote hop the user stopped as cancelled and lists it as cancelled", async () => {
+    runtime.setA2ACollaborationSettings({ maxRounds: 2 });
+    // Behaves like the real router: the pending call rejects once its signal aborts.
+    callRemoteAgent.mockImplementation(
+      (_hubId, _from, _to, _message, context) =>
+        new Promise<string>((_, reject) => {
+          context.signal?.addEventListener(
+            "abort",
+            () => reject(new DOMException("Remote Agent call aborted", "AbortError")),
+            { once: true },
+          );
+        }),
+    );
+    reply("caller", `@${remoteId} review the schema\n@Callee confirm the index`);
+    const seen = captureCallsWhenCalleeRuns("@Third double-check the rollback");
+
+    const task = runtime.handleUserMessage(conversationId, "Verify the migration", [], "caller");
+    let remoteReplyId = "";
+    await vi.waitFor(() => {
+      expect(callRemoteAgent).toHaveBeenCalled();
+      remoteReplyId = replyOf(remoteId).id;
+    });
+    runtime.cancel(remoteReplyId);
+    await task;
+
+    expect(seen.calls).toEqual([
+      ["caller", 0, "done"],
+      [remoteId, 1, "cancelled"],
+      ["callee", 2, "running"],
+    ]);
+    expect(unansweredNotice()?.metadata?.a2aUnansweredHops).toEqual([
+      expect.objectContaining({ toAgentId: remoteId, reason: "cancelled" }),
+      expect.objectContaining({ toAgentId: "third", reason: "round_limit" }),
+    ]);
   });
 });

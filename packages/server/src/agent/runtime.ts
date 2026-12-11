@@ -86,11 +86,7 @@ interface CollaborationHop {
   /** The collaboration round the forward consumed (set once forwarded). */
   round?: number;
   outcome:
-    | "pending"
-    | "answered"
-    | "untracked"
-    | "interrupted"
-    | Exclude<UnansweredHopReason, "timeout" | "cancelled">;
+    "pending" | "answered" | "interrupted" | Exclude<UnansweredHopReason, "timeout" | "cancelled">;
 }
 
 export interface UnansweredHop {
@@ -400,7 +396,7 @@ export class AgentRuntime {
   ): Promise<void> {
     const remoteHubId = this.registry.getRemoteAgentHub(agentId);
     if (remoteHubId) {
-      await this.routeMessageToRemoteAgent(conversationId, agentId, content);
+      await this.routeMessageToRemoteAgent(conversationId, agentId, content, collaborationRun);
       return;
     }
     const adapter = this.registry.getAdapter(agentId);
@@ -461,11 +457,15 @@ export class AgentRuntime {
   /**
    * Deliver a user message to an Agent hosted on a paired Hub via the A2A bus
    * (relay-encrypted RPC); the remote Hub executes and streams the reply back.
+   * Inside a collaboration run the call is recorded like a local one, for the
+   * status snapshot only: the run's budget, wall clock and cancel are not
+   * wired into this path, and recording does not change that.
    */
   private async routeMessageToRemoteAgent(
     conversationId: string,
     agentId: string,
     content: string,
+    collaborationRun?: CollaborationRun,
   ): Promise<void> {
     const reply = createMessage({
       conversationId,
@@ -484,8 +484,14 @@ export class AgentRuntime {
       conversationId,
       isTyping: true,
     });
+    if (collaborationRun) this.recordCollaborationCallStart(collaborationRun, reply.id, agentId);
     const startedAt = Date.now();
     let output = "";
+    // The bus reports some failures (relay down, gate refusal) as in-band
+    // error chunks rather than a throw; the call record still reads them as
+    // a failure even though the message keeps its existing "done" status.
+    let receivedText = false;
+    let receivedError = false;
     // Register a controller so runtime.cancel(messageId) actually aborts this
     // remote call (the previous unregistered signal could never be aborted),
     // and forward the user's configured call timeout — without it this path
@@ -501,8 +507,10 @@ export class AgentRuntime {
         signal: controller.signal,
         a2aCallTimeoutMs: callTimeoutMinutes * 60_000,
       })) {
+        if (collaborationRun) collaborationRun.lastActivityAt = Date.now();
         if (chunk.type === "text" || chunk.type === "task_step") {
           output += chunk.content;
+          receivedText ||= chunk.content.length > 0;
           this.events.publish(conversationId, {
             type: "stream",
             messageId: reply.id,
@@ -510,13 +518,26 @@ export class AgentRuntime {
           });
         } else if (chunk.type === "error") {
           output += (output ? "\n" : "") + chunk.content;
+          receivedError = true;
         }
       }
       this.finish(reply, output, "done", [], startedAt, agentId);
+      this.recordCollaborationCallEnd(
+        collaborationRun,
+        reply.id,
+        receivedError ? (receivedText ? "partial" : "error") : "done",
+      );
     } catch (error) {
       const detail = messageFromError(error);
       logger.error({ err: error, conversationId, agentId }, "Remote agent call failed");
       this.finish(reply, output || detail, output ? "partial" : "error", [], startedAt, agentId);
+      const cancelled =
+        controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError");
+      this.recordCollaborationCallEnd(
+        collaborationRun,
+        reply.id,
+        cancelled ? "cancelled" : output ? "partial" : "error",
+      );
     } finally {
       this.controllers.delete(reply.id);
       this.events.publish(conversationId, {
@@ -904,9 +925,8 @@ export class AgentRuntime {
       (item) => item.round === hop.round && item.agentId === hop.toAgentId,
     );
     if (!call) {
-      // No local invocation: a remote Agent (its outcome is not observed
-      // here) or a local one that was unavailable / failed its preflight.
-      hop.outcome = this.registry.getRemoteAgentHub(hop.toAgentId) ? "untracked" : "error";
+      // No invocation was recorded: the target was unavailable or failed its preflight.
+      hop.outcome = "error";
       return;
     }
     if (call.state === "done") hop.outcome = "answered";
@@ -918,7 +938,7 @@ export class AgentRuntime {
     const interruptedReason: UnansweredHopReason =
       run.stopReason === "task_timeout" ? "timeout" : "cancelled";
     return run.hops.flatMap((hop): UnansweredHop[] => {
-      if (hop.outcome === "answered" || hop.outcome === "untracked") return [];
+      if (hop.outcome === "answered") return [];
       // A hop left "pending" means its routing threw before an outcome was read.
       const reason: UnansweredHopReason =
         hop.outcome === "interrupted" ||
