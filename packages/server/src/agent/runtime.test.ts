@@ -1163,21 +1163,88 @@ describe("AgentRuntime remote-hub collaboration calls", () => {
     expect(notice?.content).toContain(`${remoteId} (asked by Caller): failed`);
   });
 
-  it("records a remote hop the user stopped as cancelled and lists it as cancelled", async () => {
-    runtime.setA2ACollaborationSettings({ maxRounds: 2 });
-    // Behaves like the real router: the pending call rejects once its signal aborts.
+  /**
+   * Behaves like the real router: the pending call never answers on its own
+   * and rejects with the signal's reason once that signal aborts.
+   */
+  function hangRemoteUntilAborted() {
     callRemoteAgent.mockImplementation(
       (_hubId, _from, _to, _message, context) =>
         new Promise<string>((_, reject) => {
           context.signal?.addEventListener(
             "abort",
-            () => reject(new DOMException("Remote Agent call aborted", "AbortError")),
+            () =>
+              reject(
+                context.signal?.reason instanceof Error
+                  ? context.signal.reason
+                  : new DOMException("Remote Agent call aborted", "AbortError"),
+              ),
             { once: true },
           );
         }),
     );
+  }
+
+  /** The signal the runtime handed to the (fake) cross-Hub transport. */
+  function remoteSignal() {
+    const signal = callRemoteAgent.mock.calls[0]?.[4].signal;
+    if (!signal) throw new Error("Remote call was not given a signal");
+    return signal;
+  }
+
+  /**
+   * The run's calls and stop reason at the moment the remote call settles
+   * (its typing indicator goes off) — after its record ends, before run teardown.
+   */
+  function captureStatusWhenRemoteSettles() {
+    const seen: { calls?: Array<[string, number, string]>; stopReason?: string } = {};
+    const publish = events.publish.bind(events);
+    vi.spyOn(events, "publish").mockImplementation((id, payload) => {
+      if (payload.type === "typing" && payload.agentId === remoteId && !payload.isTyping) {
+        const run = runtime.getCollaborationStatus(conversationId).runs[0];
+        seen.calls = run?.calls.map((call) => [call.agentId, call.round, call.state]);
+        seen.stopReason = run?.stopReason;
+      }
+      return publish(id, payload);
+    });
+    return seen;
+  }
+
+  it("aborts an in-flight remote call when the user stops the collaboration", async () => {
+    hangRemoteUntilAborted();
     reply("caller", `@${remoteId} review the schema\n@Callee confirm the index`);
-    const seen = captureCallsWhenCalleeRuns("@Third double-check the rollback");
+    const callee = vi.spyOn(adapter("callee"), "handleMessage");
+    const seen = captureStatusWhenRemoteSettles();
+
+    const task = runtime.handleUserMessage(conversationId, "Verify the migration", [], "caller");
+    await vi.waitFor(() => expect(callRemoteAgent).toHaveBeenCalled());
+    // What the status strip's stop button sends: the run initiator's id.
+    const rootId = runtime.getCollaborationStatus(conversationId).runs[0]?.initiator.messageId;
+    expect(rootId).toBeDefined();
+    runtime.cancel(rootId ?? "");
+    await task;
+
+    // The abort reached the transport, which is what sends a2a_cancel.
+    expect(remoteSignal().aborted).toBe(true);
+    expect(seen).toEqual({
+      calls: [
+        ["caller", 0, "done"],
+        [remoteId, 1, "cancelled"],
+      ],
+      stopReason: "cancelled",
+    });
+    expect(callee).not.toHaveBeenCalled();
+    expect(replyOf(remoteId).status).toBe("error");
+    expect(runtime.getCollaborationStatus(conversationId).active).toBe(false);
+    // A user stop writes no unanswered-requests notice.
+    expect(unansweredNotice()).toBeUndefined();
+  });
+
+  it("stops the whole run when the remote reply itself is cancelled, like a local reply", async () => {
+    hangRemoteUntilAborted();
+    reply("caller", `@${remoteId} review the schema\n@Callee confirm the index`);
+    const callee = vi.spyOn(adapter("callee"), "handleMessage");
+    const seen = captureStatusWhenRemoteSettles();
 
     const task = runtime.handleUserMessage(conversationId, "Verify the migration", [], "caller");
     let remoteReplyId = "";
@@ -1188,14 +1255,106 @@ describe("AgentRuntime remote-hub collaboration calls", () => {
     runtime.cancel(remoteReplyId);
     await task;
 
-    expect(seen.calls).toEqual([
-      ["caller", 0, "done"],
-      [remoteId, 1, "cancelled"],
-      ["callee", 2, "running"],
-    ]);
-    expect(unansweredNotice()?.metadata?.a2aUnansweredHops).toEqual([
-      expect.objectContaining({ toAgentId: remoteId, reason: "cancelled" }),
-      expect.objectContaining({ toAgentId: "third", reason: "round_limit" }),
-    ]);
+    expect(remoteSignal().aborted).toBe(true);
+    // The run is stopped as cancelled, so the next mention is never forwarded.
+    expect(seen).toEqual({
+      calls: [
+        ["caller", 0, "done"],
+        [remoteId, 1, "cancelled"],
+      ],
+      stopReason: "cancelled",
+    });
+    expect(callee).not.toHaveBeenCalled();
+    expect(runtime.getCollaborationStatus(conversationId).active).toBe(false);
+    expect(unansweredNotice()).toBeUndefined();
   });
+
+  it("aborts an in-flight remote call at the task wall clock and lists it as timed out", async () => {
+    vi.useFakeTimers();
+    hangRemoteUntilAborted();
+    reply("caller", `@${remoteId} review the schema`);
+    const seen = captureStatusWhenRemoteSettles();
+
+    const task = runtime.handleUserMessage(conversationId, "Verify the migration", [], "caller");
+    await vi.advanceTimersByTimeAsync(DEFAULT_A2A_TASK_TIMEOUT_MS);
+    await task;
+
+    expect(remoteSignal().aborted).toBe(true);
+    expect((remoteSignal().reason as DOMException).name).toBe("TimeoutError");
+    expect(seen).toEqual({
+      calls: [
+        ["caller", 0, "done"],
+        [remoteId, 1, "cancelled"],
+      ],
+      stopReason: "task_timeout",
+    });
+    expect(runtime.getCollaborationStatus(conversationId).active).toBe(false);
+    const notice = repository
+      .listAllMessages(conversationId)
+      .find((message) => message.metadata?.systemNotice === "a2a_task_timeout");
+    expect(notice?.metadata?.a2aUnansweredHops).toEqual([
+      {
+        fromAgentId: "caller",
+        toAgentId: remoteId,
+        parentMessageId: replyOf("caller").id,
+        reason: "timeout",
+      },
+    ]);
+    expect(notice?.content).toContain(`${remoteId} (asked by Caller): timed out`);
+  });
+
+  it("does not abort a remote call that already answered when the run stops later", async () => {
+    callRemoteAgent.mockResolvedValue("Schema looks right.");
+    reply("caller", `@${remoteId} review the schema\n@Callee confirm the index`);
+    hang("callee");
+
+    const task = runtime.handleUserMessage(conversationId, "Verify the migration", [], "caller");
+    await vi.waitFor(() => expect(adapter("callee").handleMessage).toHaveBeenCalled());
+    runtime.cancel(
+      runtime.getCollaborationStatus(conversationId).runs[0]?.initiator.messageId ?? "",
+    );
+    await task;
+
+    // A late abort would make the real router send a2a_cancel for a finished call.
+    expect(remoteSignal().aborted).toBe(false);
+    expect(replyOf(remoteId)).toMatchObject({ status: "done", content: "Schema looks right." });
+  });
+
+  it("leaves a remote call outside any collaboration run unchanged", async () => {
+    // A single-Agent conversation has no collaboration run.
+    const directId = repository.createConversation("Remote DM", "direct", [remoteId]).id;
+    hangRemoteUntilAborted();
+
+    const task = runtime.handleUserMessage(directId, "Review the schema", [], remoteId);
+    let remoteReplyId = "";
+    await vi.waitFor(() => {
+      expect(callRemoteAgent).toHaveBeenCalled();
+      remoteReplyId =
+        repository.listAllMessages(directId).find((message) => message.fromId === remoteId)?.id ??
+        "";
+      expect(remoteReplyId).not.toBe("");
+    });
+    expect(runtime.getCollaborationStatus(directId).active).toBe(false);
+    // Its own cancel still aborts it through its own controller.
+    runtime.cancel(remoteReplyId);
+    await task;
+
+    expect(remoteSignal().aborted).toBe(true);
+    expect((remoteSignal().reason as DOMException).name).toBe("AbortError");
+    expect(
+      repository.listAllMessages(directId).find((message) => message.id === remoteReplyId)?.status,
+    ).toBe("error");
+    expect(runtime.getCollaborationStatus(directId).active).toBe(false);
+  });
+
+  function hang(id: string) {
+    vi.spyOn(adapter(id), "handleMessage").mockImplementation(async function* (_message, context) {
+      yield { type: "text", content: "working" };
+      await new Promise<never>((_, reject) => {
+        context.signal?.addEventListener("abort", () => reject(context.signal?.reason), {
+          once: true,
+        });
+      });
+    });
+  }
 });

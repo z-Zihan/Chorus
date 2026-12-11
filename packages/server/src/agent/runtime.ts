@@ -457,9 +457,10 @@ export class AgentRuntime {
   /**
    * Deliver a user message to an Agent hosted on a paired Hub via the A2A bus
    * (relay-encrypted RPC); the remote Hub executes and streams the reply back.
-   * Inside a collaboration run the call is recorded like a local one, for the
-   * status snapshot only: the run's budget, wall clock and cancel are not
-   * wired into this path, and recording does not change that.
+   * Inside a collaboration run the call is recorded and tracked like a local
+   * reply: stopping the run (user cancel, task wall clock) aborts the call, and
+   * cancelling this reply stops the whole run. The abort reaches the remote
+   * Hub as an a2a_cancel sent by the HubMessageRouter.
    */
   private async routeMessageToRemoteAgent(
     conversationId: string,
@@ -484,7 +485,10 @@ export class AgentRuntime {
       conversationId,
       isTyping: true,
     });
-    if (collaborationRun) this.recordCollaborationCallStart(collaborationRun, reply.id, agentId);
+    if (collaborationRun) {
+      this.trackCollaborationMessage(collaborationRun, reply.id);
+      this.recordCollaborationCallStart(collaborationRun, reply.id, agentId);
+    }
     const startedAt = Date.now();
     let output = "";
     // The bus reports some failures (relay down, gate refusal) as in-band
@@ -498,6 +502,15 @@ export class AgentRuntime {
     // always fell back to the 5-minute default.
     const controller = new AbortController();
     this.controllers.set(reply.id, controller);
+    // Inside a collaboration run, the run's stop (user cancel or the task wall
+    // clock) aborts this call too, with the run's reason. Linked through a
+    // listener removed in `finally` rather than AbortSignal.any, so a run that
+    // stops after this call settled never aborts it — the router sends
+    // a2a_cancel to the remote Hub on abort and must not do so for a finished call.
+    const runSignal = collaborationRun?.controller.signal;
+    const abortWithRun = () => controller.abort(runSignal?.reason);
+    if (runSignal?.aborted) abortWithRun();
+    else runSignal?.addEventListener("abort", abortWithRun, { once: true });
     const { callTimeoutMinutes } = this.getA2ACollaborationSettings();
     try {
       const history = this.repository.listMessages(conversationId);
@@ -539,6 +552,7 @@ export class AgentRuntime {
         cancelled ? "cancelled" : output ? "partial" : "error",
       );
     } finally {
+      runSignal?.removeEventListener("abort", abortWithRun);
       this.controllers.delete(reply.id);
       this.events.publish(conversationId, {
         type: "typing",
