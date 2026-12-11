@@ -258,3 +258,54 @@ describe("HubMessageRouter execution acknowledgements", () => {
     router.destroy();
   });
 });
+
+describe("HubMessageRouter remote call cancellation", () => {
+  function createRouter() {
+    const relayClient = {
+      onMessage: vi.fn(),
+      onOfflineMessages: vi.fn(),
+      onPresence: vi.fn(),
+    } as unknown as RelayClient;
+    const router = new HubMessageRouter(
+      {} as HubIdentity,
+      {} as AgentRegistry,
+      {} as AgentRuntime,
+      relayClient,
+      {} as ConnectionManager,
+      { id: "local-user", name: "Local User" },
+      {} as DirectoryService,
+      new TrustStore(),
+      { listRoomIds: vi.fn(() => []) } as unknown as Repository,
+    );
+    const handleOutbound = vi
+      .spyOn(router, "handleOutbound")
+      .mockImplementation(async (_hubId, message) =>
+        typeof message === "string" ? "chat" : message.messageId,
+      );
+    return { router, handleOutbound };
+  }
+
+  it("sends a2a_cancel for the call to the remote Hub when the caller's signal aborts", async () => {
+    const { router, handleOutbound } = createRouter();
+    const controller = new AbortController();
+
+    const call = router.callRemoteAgent("remote-hub", "user", "reviewer", "Review", {
+      conversationId: "conversation-1",
+      history: [],
+      signal: controller.signal,
+    });
+    await vi.waitFor(() => expect(handleOutbound).toHaveBeenCalledTimes(1));
+    const callId = (handleOutbound.mock.calls[0]?.[1] as { messageId: string }).messageId;
+    controller.abort(new DOMException("Agent collaboration cancelled", "AbortError"));
+
+    await expect(call).rejects.toMatchObject({ name: "AbortError" });
+    expect(handleOutbound).toHaveBeenCalledTimes(2);
+    expect(handleOutbound.mock.calls[1]?.[0]).toBe("remote-hub");
+    expect(handleOutbound.mock.calls[1]?.[1]).toMatchObject({
+      messageType: "a2a_cancel",
+      content: callId,
+      metadata: { correlationId: callId },
+    });
+    router.destroy();
+  });
+});
