@@ -54,6 +54,8 @@ export const DEFAULT_A2A_TASK_TIMEOUT_MS = 20 * 60_000;
  * ending, the next round starting) becomes a single update. Run end flushes.
  */
 export const A2A_RUN_UPDATE_THROTTLE_MS = 250;
+/** Body of a reply the user (or its collaboration run) stopped before it produced text. */
+const GENERATION_STOPPED_TEXT = "生成已停止";
 const A2A_MAX_ROUNDS_SETTING = "a2a.maxRounds";
 const A2A_CALL_TIMEOUT_MINUTES_SETTING = "a2a.callTimeoutMinutes";
 
@@ -541,8 +543,20 @@ export class AgentRuntime {
         receivedError ? (receivedText ? "partial" : "error") : "done",
       );
     } catch (error) {
-      const detail = messageFromError(error);
-      logger.error({ err: error, conversationId, agentId }, "Remote agent call failed");
+      // Our own controller aborts only when this reply or its run is stopped
+      // (user stop, task wall clock); word that like a stopped local reply
+      // instead of surfacing the abort reason. Any other failure is a real
+      // remote error and keeps its message.
+      const stopped = controller.signal.aborted;
+      const detail = stopped ? GENERATION_STOPPED_TEXT : messageFromError(error);
+      if (stopped) {
+        logger.warn(
+          { conversationId, agentId, reason: "cancelled" },
+          "Remote agent call cancelled",
+        );
+      } else {
+        logger.error({ err: error, conversationId, agentId }, "Remote agent call failed");
+      }
       this.finish(reply, output || detail, output ? "partial" : "error", [], startedAt, agentId);
       const cancelled =
         controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError");
@@ -784,7 +798,7 @@ export class AgentRuntime {
       const cancelled =
         signal.aborted || (error instanceof DOMException && error.name === "AbortError");
       const status: MessageStatus = output ? "partial" : "error";
-      const detail = cancelled ? "生成已停止" : messageFromError(error);
+      const detail = cancelled ? GENERATION_STOPPED_TEXT : messageFromError(error);
       if (!cancelled) {
         logger.error(
           {
