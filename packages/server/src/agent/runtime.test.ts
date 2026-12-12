@@ -1161,6 +1161,11 @@ describe("AgentRuntime remote-hub collaboration calls", () => {
       },
     ]);
     expect(notice?.content).toContain(`${remoteId} (asked by Caller): failed`);
+    // A real remote error keeps its own message; it is not worded as a stop.
+    expect(replyOf(remoteId)).toMatchObject({
+      status: "error",
+      content: "Remote Agent call timed out after 5 minutes",
+    });
   });
 
   /**
@@ -1234,7 +1239,8 @@ describe("AgentRuntime remote-hub collaboration calls", () => {
       stopReason: "cancelled",
     });
     expect(callee).not.toHaveBeenCalled();
-    expect(replyOf(remoteId).status).toBe("error");
+    // Worded like a stopped local reply, not with the run's abort reason.
+    expect(replyOf(remoteId)).toMatchObject({ status: "error", content: "生成已停止" });
     expect(runtime.getCollaborationStatus(conversationId).active).toBe(false);
     // A user stop writes no unanswered-requests notice.
     expect(unansweredNotice()).toBeUndefined();
@@ -1256,6 +1262,7 @@ describe("AgentRuntime remote-hub collaboration calls", () => {
     await task;
 
     expect(remoteSignal().aborted).toBe(true);
+    expect(replyOf(remoteId)).toMatchObject({ status: "error", content: "生成已停止" });
     // The run is stopped as cancelled, so the next mention is never forwarded.
     expect(seen).toEqual({
       calls: [
@@ -1288,6 +1295,7 @@ describe("AgentRuntime remote-hub collaboration calls", () => {
       ],
       stopReason: "task_timeout",
     });
+    expect(replyOf(remoteId)).toMatchObject({ status: "error", content: "生成已停止" });
     expect(runtime.getCollaborationStatus(conversationId).active).toBe(false);
     const notice = repository
       .listAllMessages(conversationId)
@@ -1342,8 +1350,8 @@ describe("AgentRuntime remote-hub collaboration calls", () => {
     expect(remoteSignal().aborted).toBe(true);
     expect((remoteSignal().reason as DOMException).name).toBe("AbortError");
     expect(
-      repository.listAllMessages(directId).find((message) => message.id === remoteReplyId)?.status,
-    ).toBe("error");
+      repository.listAllMessages(directId).find((message) => message.id === remoteReplyId),
+    ).toMatchObject({ status: "error", content: "生成已停止" });
     expect(runtime.getCollaborationStatus(directId).active).toBe(false);
   });
 
