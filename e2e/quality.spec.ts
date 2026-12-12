@@ -6,7 +6,8 @@ type FixtureMode =
   | "onboarding-error"
   | "onboarding-load-error"
   | "conversation-error"
-  | "collaboration-active";
+  | "collaboration-active"
+  | "system-notices";
 
 interface FixtureState {
   mode: FixtureMode;
@@ -119,6 +120,66 @@ const messages = [
     timestamp: now - 1_000,
     status: "done",
   },
+];
+
+// System notices the runtime posts into a group when a collaboration ends or a
+// route is blocked; the metadata shapes mirror packages/server/src/agent/runtime.ts.
+function systemNotice(id: string, offset: number, metadata: Record<string, unknown>) {
+  return {
+    id,
+    conversationId: "fixture-group",
+    fromType: "agent",
+    fromId: "fixture-claude",
+    content: "[system] fixture notice",
+    timestamp: now - offset,
+    status: "done",
+    metadata,
+  };
+}
+
+const unansweredHops = (
+  [
+    ["fixture-claude", "fixture-codex", "timeout"],
+    ["fixture-codex", "fixture-claude", "cancelled"],
+    ["fixture-claude", "fixture-opencode", "blocked"],
+    ["fixture-codex", "fixture-opencode", "round_limit"],
+    ["fixture-opencode", "fixture-codex", "error"],
+  ] as const
+).map(([fromAgentId, toAgentId, reason]) => ({
+  fromAgentId,
+  toAgentId,
+  parentMessageId: "fixture-user-msg",
+  reason,
+}));
+
+const systemNoticeMessages = [
+  systemNotice("fixture-notice-blocked-denied", 6_000, {
+    systemNotice: "a2a_route_blocked",
+    a2aBlockReason: "denied",
+    a2aFromAgentId: "fixture-claude",
+    a2aToAgentId: "fixture-codex",
+  }),
+  systemNotice("fixture-notice-blocked-rejected", 5_000, {
+    systemNotice: "a2a_route_blocked",
+    a2aBlockReason: "rejected",
+    a2aFromAgentId: "fixture-codex",
+    a2aToAgentId: "fixture-claude",
+  }),
+  systemNotice("fixture-notice-blocked-expired", 4_000, {
+    systemNotice: "a2a_route_blocked",
+    a2aBlockReason: "expired",
+    a2aToAgentId: "fixture-opencode",
+  }),
+  systemNotice("fixture-notice-round-limit", 3_000, {
+    systemNotice: "a2a_round_limit",
+    a2aMaxRounds: 12,
+    a2aUnansweredHops: unansweredHops,
+  }),
+  systemNotice("fixture-notice-unanswered", 2_000, {
+    systemNotice: "a2a_unanswered_hops",
+    a2aRunId: "fixture-run",
+    a2aUnansweredHops: unansweredHops.slice(0, 2),
+  }),
 ];
 
 function json(route: Route, body: unknown, status = 200) {
@@ -274,7 +335,11 @@ async function installApiFixture(page: Page) {
       return json(route, agents.slice(0, 2));
     }
     if (/^\/conversations\/[^/]+\/messages$/u.test(path)) {
-      return json(route, path.includes("fixture-dm") ? messages : []);
+      if (path.includes("fixture-dm")) return json(route, messages);
+      if (path.includes("fixture-group") && fixtureState.mode === "system-notices") {
+        return json(route, systemNoticeMessages);
+      }
+      return json(route, []);
     }
     if (path === "/conversations" && method === "GET") {
       if (url.searchParams.get("archived") === "true") return json(route, []);
@@ -753,4 +818,56 @@ test("group collaboration status strip is named, compact and passes the axe gate
   fixtureState.collaborationStopped = true;
   pushRunUpdate({ conversationId: "fixture-group", active: false, runs: [] });
   await expect(page.getByRole("group", { name: "Agent 协作进行中" })).toHaveCount(0);
+});
+
+test("system notice cards are named lists and pass the axe gate", async ({ page }) => {
+  setFixtureMode(page, "system-notices");
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/");
+  await page.getByRole("button", { name: /^Fixture Group 不到/ }).click();
+  await expect(page.getByRole("heading", { level: 1, name: "Fixture Group" })).toBeVisible();
+
+  const log = page.getByRole("log");
+  const notices = log.getByRole("status");
+  await expect(notices).toHaveCount(5);
+
+  // Blocked routes: one pill per reason, with and without a sender.
+  await expect(notices.nth(0)).toHaveText(
+    "Fixture Claude 发给 Fixture Codex 的请求被拦下：此会话已关闭 Agent 间消息。",
+  );
+  await expect(notices.nth(1)).toHaveText(
+    "Fixture Codex 发给 Fixture Claude 的请求被拦下：转发未获批准。",
+  );
+  await expect(notices.nth(2)).toHaveText("发给 Fixture OpenCode 的请求被拦下：审批请求已过期。");
+  for (const pill of [notices.nth(0), notices.nth(1), notices.nth(2)]) {
+    await expect(pill.getByRole("list")).toHaveCount(0);
+  }
+
+  // Round-limit notice: summary text plus a list named by its visible title.
+  const roundLimit = notices.nth(3);
+  await expect(roundLimit).toContainText("自动协作已达到 12 轮上限并停止。");
+  await expect(roundLimit.getByText("未得到回答的请求", { exact: true })).toBeVisible();
+  const roundLimitList = roundLimit.getByRole("list", { name: "未得到回答的请求", exact: true });
+  await expect(roundLimitList).toBeVisible();
+  await expect(roundLimitList.getByRole("listitem")).toHaveText([
+    "Fixture Codex（由 Fixture Claude 发起）— 超时",
+    "Fixture Claude（由 Fixture Codex 发起）— 被取消",
+    "Fixture OpenCode（由 Fixture Claude 发起）— 被权限闸拦下",
+    "Fixture OpenCode（由 Fixture Codex 发起）— 轮次用尽",
+    "Fixture Codex（由 Fixture OpenCode 发起）— 出错",
+  ]);
+
+  // Standalone unanswered-hops notice.
+  const unanswered = notices.nth(4);
+  await expect(unanswered).toContainText("自动协作已结束，有请求未得到回答。");
+  const unansweredList = unanswered.getByRole("list", { name: "未得到回答的请求", exact: true });
+  await expect(unansweredList.getByRole("listitem")).toHaveText([
+    "Fixture Codex（由 Fixture Claude 发起）— 超时",
+    "Fixture Claude（由 Fixture Codex 发起）— 被取消",
+  ]);
+
+  // Every list in the message area is one of the two named cards.
+  await expect(log.getByRole("list", { name: "未得到回答的请求", exact: true })).toHaveCount(2);
+  await expectNoSeriousAxeViolations(page, '[role="log"]');
+  await expectNoSeriousAxeViolations(page);
 });
