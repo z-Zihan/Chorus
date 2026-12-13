@@ -30,6 +30,7 @@
   "expandMessage": "展开全文",
   "collapseMessage": "收起",
   "partialMessage": "消息不完整（流式中断）",
+  "generationStopped": "生成已停止",
   "messageSending": "正在发送…",
   "messageSendFailed": "发送失败",
   "statusFixture": {

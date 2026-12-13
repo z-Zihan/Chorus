@@ -30,6 +30,7 @@
   "expandMessage": "Show more",
   "collapseMessage": "Show less",
   "partialMessage": "Incomplete message (stream interrupted)",
+  "generationStopped": "Generation stopped",
   "messageSending": "Sending…",
   "messageSendFailed": "Could not send",
   "statusFixture": {

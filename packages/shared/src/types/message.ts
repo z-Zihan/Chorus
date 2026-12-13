@@ -25,6 +25,8 @@ export interface MessageMetadata {
   tokensUsed?: number;
   durationMs?: number;
   chunks?: StreamChunk[];
+  /** Set on a reply that was stopped (user stop or its collaboration run's stop). */
+  generationStopped?: boolean;
   [key: string]: unknown;
 }
 

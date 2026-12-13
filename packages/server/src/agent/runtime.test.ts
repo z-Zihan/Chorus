@@ -20,6 +20,13 @@ const config: AppConfig = {
   ],
 };
 
+/** A reply stopped before any text: stored stop text plus the UI-language flag. */
+const STOPPED_REPLY = {
+  status: "error",
+  content: "生成已停止",
+  metadata: expect.objectContaining({ generationStopped: true }),
+};
+
 describe("AgentRuntime A2A permissions", () => {
   let database: DatabaseContext;
   let repository: Repository;
@@ -592,8 +599,67 @@ describe("AgentRuntime A2A permissions", () => {
         id: activeReplyId,
         content: "work started",
         status: "partial",
+        metadata: expect.objectContaining({ generationStopped: true }),
       }),
     );
+  });
+
+  describe("generationStopped flag on local replies", () => {
+    function localReply() {
+      const found = repository
+        .listAllMessages(conversationId)
+        .find((message) => message.fromId === "caller");
+      if (!found) throw new Error("Missing caller reply");
+      return found;
+    }
+
+    it("flags a reply stopped before any text and keeps the stored stop text", async () => {
+      const caller = registry.getAdapter("caller");
+      if (!caller) throw new Error("Missing test adapter");
+      let started: (() => void) | undefined;
+      const ready = new Promise<void>((resolve) => {
+        started = resolve;
+      });
+      vi.spyOn(caller, "handleMessage").mockImplementation(async function* (_message, context) {
+        await new Promise<never>((_, reject) => {
+          context.signal?.addEventListener("abort", () => reject(context.signal?.reason), {
+            once: true,
+          });
+          started?.();
+        });
+      });
+
+      const task = runtime.handleUserMessage(conversationId, "Stop before text", [], "caller");
+      await ready;
+      runtime.cancel(localReply().id);
+      await task;
+
+      expect(localReply()).toMatchObject({
+        status: "error",
+        content: "生成已停止",
+        metadata: expect.objectContaining({ generationStopped: true }),
+      });
+    });
+
+    it("does not flag a reply that completes normally", async () => {
+      await runtime.handleUserMessage(conversationId, "Just answer", [], "caller");
+
+      expect(localReply().status).toBe("done");
+      expect(localReply().metadata).not.toHaveProperty("generationStopped");
+    });
+
+    it("does not flag a reply that fails with a real error", async () => {
+      const caller = registry.getAdapter("caller");
+      if (!caller) throw new Error("Missing test adapter");
+      vi.spyOn(caller, "handleMessage").mockImplementation(async function* () {
+        throw new Error("Model backend unavailable");
+      });
+
+      await runtime.handleUserMessage(conversationId, "Fail please", [], "caller");
+
+      expect(localReply()).toMatchObject({ status: "error", content: "Model backend unavailable" });
+      expect(localReply().metadata).not.toHaveProperty("generationStopped");
+    });
   });
 
   it("exposes a read-only status snapshot of the in-flight collaboration run", async () => {
@@ -1292,6 +1358,7 @@ describe("AgentRuntime remote-hub collaboration calls", () => {
       ["callee", 2, "running"],
     ]);
     expect(replyOf(remoteId)).toMatchObject({ status: "done", content: "Schema looks right." });
+    expect(replyOf(remoteId).metadata).not.toHaveProperty("generationStopped");
     // An answered remote hop is not an unanswered request.
     expect(unansweredNotice()).toBeUndefined();
   });
@@ -1330,6 +1397,7 @@ describe("AgentRuntime remote-hub collaboration calls", () => {
       status: "error",
       content: "Remote Agent call timed out after 5 minutes",
     });
+    expect(replyOf(remoteId).metadata).not.toHaveProperty("generationStopped");
   });
 
   /**
@@ -1404,7 +1472,7 @@ describe("AgentRuntime remote-hub collaboration calls", () => {
     });
     expect(callee).not.toHaveBeenCalled();
     // Worded like a stopped local reply, not with the run's abort reason.
-    expect(replyOf(remoteId)).toMatchObject({ status: "error", content: "生成已停止" });
+    expect(replyOf(remoteId)).toMatchObject(STOPPED_REPLY);
     expect(runtime.getCollaborationStatus(conversationId).active).toBe(false);
     // A user stop writes no unanswered-requests notice.
     expect(unansweredNotice()).toBeUndefined();
@@ -1426,7 +1494,7 @@ describe("AgentRuntime remote-hub collaboration calls", () => {
     await task;
 
     expect(remoteSignal().aborted).toBe(true);
-    expect(replyOf(remoteId)).toMatchObject({ status: "error", content: "生成已停止" });
+    expect(replyOf(remoteId)).toMatchObject(STOPPED_REPLY);
     // The run is stopped as cancelled, so the next mention is never forwarded.
     expect(seen).toEqual({
       calls: [
@@ -1459,7 +1527,7 @@ describe("AgentRuntime remote-hub collaboration calls", () => {
       ],
       stopReason: "task_timeout",
     });
-    expect(replyOf(remoteId)).toMatchObject({ status: "error", content: "生成已停止" });
+    expect(replyOf(remoteId)).toMatchObject(STOPPED_REPLY);
     expect(runtime.getCollaborationStatus(conversationId).active).toBe(false);
     const notice = repository
       .listAllMessages(conversationId)
@@ -1603,7 +1671,7 @@ describe("AgentRuntime remote-hub collaboration calls", () => {
     expect((remoteSignal().reason as DOMException).name).toBe("AbortError");
     expect(
       repository.listAllMessages(directId).find((message) => message.id === remoteReplyId),
-    ).toMatchObject({ status: "error", content: "生成已停止" });
+    ).toMatchObject(STOPPED_REPLY);
     expect(runtime.getCollaborationStatus(directId).active).toBe(false);
   });
 

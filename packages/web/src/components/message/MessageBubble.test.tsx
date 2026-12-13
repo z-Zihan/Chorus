@@ -354,3 +354,69 @@ describe("MessageBubble system notices", () => {
     });
   });
 });
+
+describe("MessageBubble stopped replies", () => {
+  const STOPPED_TEXT = "生成已停止";
+
+  function agentReply(
+    content: string,
+    status: Message["status"],
+    metadata?: Record<string, unknown>,
+  ): Message {
+    return {
+      id: "reply-1",
+      conversationId: "conversation-1",
+      fromType: "agent",
+      fromId: "agent-caller",
+      content,
+      timestamp: 0,
+      status,
+      ...(metadata ? { metadata } : {}),
+    };
+  }
+
+  afterAll(async () => {
+    await i18n.changeLanguage("en");
+  });
+
+  it("shows a flagged stopped reply in the English UI language", async () => {
+    await i18n.changeLanguage("en");
+    const html = render(agentReply(STOPPED_TEXT, "error", { generationStopped: true }));
+
+    expect(text(html)).toContain("Generation stopped");
+    expect(html).not.toContain(STOPPED_TEXT);
+  });
+
+  it("keeps the stored text for a flagged stopped reply in the Chinese UI", async () => {
+    await i18n.changeLanguage("zh-CN");
+    const flagged = render(agentReply(STOPPED_TEXT, "error", { generationStopped: true }));
+    const unflagged = render(agentReply(STOPPED_TEXT, "error"));
+
+    expect(text(flagged)).toContain(STOPPED_TEXT);
+    expect(flagged).toBe(unflagged);
+  });
+
+  it.each(["en", "zh-CN"])(
+    "leaves an unflagged reply with the stop text unchanged (%s, no text matching)",
+    async (language) => {
+      await i18n.changeLanguage(language);
+      const html = render(agentReply(STOPPED_TEXT, "error"));
+
+      expect(text(html)).toContain(STOPPED_TEXT);
+      expect(html).not.toContain("Generation stopped");
+    },
+  );
+
+  it.each([
+    ["en", "Incomplete message (stream interrupted)"],
+    ["zh-CN", "消息不完整（流式中断）"],
+  ])("keeps a stopped partial reply's output and partial tag (%s)", async (language, tag) => {
+    await i18n.changeLanguage(language);
+    const flagged = render(agentReply("work started", "partial", { generationStopped: true }));
+
+    expect(text(flagged)).toContain("work started");
+    expect(text(flagged)).toContain(tag);
+    expect(text(flagged)).not.toContain("Generation stopped");
+    expect(flagged).toBe(render(agentReply("work started", "partial")));
+  });
+});
