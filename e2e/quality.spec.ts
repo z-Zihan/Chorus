@@ -743,6 +743,7 @@ test("group collaboration status strip is named, compact and passes the axe gate
   let pushRunUpdate: (status: object) => void = () => {
     throw new Error("WebSocket not connected");
   };
+  let pushCount = 0;
   await page.routeWebSocket(
     (url) => url.pathname === "/ws",
     (ws) => {
@@ -750,7 +751,7 @@ test("group collaboration status strip is named, compact and passes the axe gate
         ws.send(
           JSON.stringify({
             type: "a2a_run_update",
-            eventId: `fixture-run-update-${clientEvents.length}`,
+            eventId: `fixture-run-update-${(pushCount += 1)}`,
             conversationId: "fixture-group",
             status,
           }),
@@ -776,6 +777,57 @@ test("group collaboration status strip is named, compact and passes the axe gate
   const stripBox = await strip.boundingBox();
   expect(stripBox?.height).toBeLessThanOrEqual(32);
   await expectNoSeriousAxeViolations(page);
+  await expect(strip).not.toContainText("等待你确认");
+
+  // A forward held by the confirm-mode permission gate: the strip says the
+  // run is waiting for the user, and for which Agent, in the same compact row.
+  const runningRun = {
+    runId: "fixture-run",
+    state: "running",
+    initiator: { type: "user", messageId: "fixture-user-msg", agentIds: ["fixture-claude"] },
+    participants: ["fixture-claude", "fixture-codex"],
+    rounds: { used: 2, max: 12, remaining: 10, limitReached: false },
+    time: {
+      startedAt: Date.now() - 65_000,
+      elapsedMs: 65_000,
+      limitMs: 1_200_000,
+      remainingMs: 1_135_000,
+      callTimeoutMs: 300_000,
+    },
+    calls: [
+      {
+        messageId: "fixture-claude-reply",
+        agentId: "fixture-claude",
+        round: 0,
+        state: "done",
+        startedAt: Date.now() - 64_000,
+        endedAt: Date.now() - 10_000,
+      },
+    ],
+    lastActivityAt: Date.now(),
+  };
+  const awaitingCall = {
+    messageId: "fixture-confirm-thread",
+    agentId: "fixture-codex",
+    round: 3,
+    state: "awaiting_confirmation",
+    startedAt: Date.now() - 2_000,
+    awaitingConfirmation: { threadId: "fixture-confirm-thread", since: Date.now() - 2_000 },
+  };
+  pushRunUpdate({
+    conversationId: "fixture-group",
+    active: true,
+    runs: [{ ...runningRun, calls: [...runningRun.calls, awaitingCall] }],
+  });
+  await expect(strip.getByRole("status")).toContainText("等待你确认：Fixture Codex");
+  await expect(strip.getByRole("status")).toContainText("第 2/12 轮");
+  expect((await strip.boundingBox())?.height).toBeLessThanOrEqual(32);
+  await expectNoSeriousAxeViolations(page);
+
+  // Once the forward is confirmed the call is running again and the text goes.
+  pushRunUpdate({ conversationId: "fixture-group", active: true, runs: [runningRun] });
+  await expect(strip.getByRole("status")).not.toContainText("等待你确认");
+  await expect(strip).toBeVisible();
 
   // Switching to a conversation without a run hides the strip. (The DM row's
   // name starts with its avatar initials; /^Fixture DM/ is its actions menu.)

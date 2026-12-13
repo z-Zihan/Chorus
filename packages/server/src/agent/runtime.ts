@@ -74,6 +74,16 @@ interface CollaborationRun extends CollaborationRunState {
   timeoutNotice?: Message;
 }
 
+/**
+ * Observation-only hooks on one confirm-mode wait, keyed by the request's
+ * threadId. Called after the gate has decided to wait and after it settled;
+ * they never influence the decision.
+ */
+interface ConfirmationObserver {
+  onWait(threadId: string, since: number): void;
+  onSettle(result: A2AAuthorizationResult): void;
+}
+
 export type UnansweredHopReason = "timeout" | "cancelled" | "blocked" | "round_limit" | "error";
 
 /**
@@ -120,6 +130,8 @@ export class AgentRuntime {
       abort?: () => void;
     }
   >();
+  /** Collaboration calls watching a confirm-mode wait, by A2A threadId. */
+  private readonly confirmationObservers = new Map<string, ConfirmationObserver>();
   private readonly collaborationRuns = new Map<string, CollaborationRun>();
   private readonly collaborationRunByMessageId = new Map<string, string>();
   /** Pending coalesced `a2a_run_update` pushes, by conversation. */
@@ -395,10 +407,18 @@ export class AgentRuntime {
     content: string,
     mentionedAgents: string[],
     collaborationRun?: CollaborationRun,
+    /** An approved forward's placeholder call, adopted as this reply's record. */
+    pendingCall?: CollaborationCallRecord,
   ): Promise<void> {
     const remoteHubId = this.registry.getRemoteAgentHub(agentId);
     if (remoteHubId) {
-      await this.routeMessageToRemoteAgent(conversationId, agentId, content, collaborationRun);
+      await this.routeMessageToRemoteAgent(
+        conversationId,
+        agentId,
+        content,
+        collaborationRun,
+        pendingCall,
+      );
       return;
     }
     const adapter = this.registry.getAdapter(agentId);
@@ -451,7 +471,7 @@ export class AgentRuntime {
     this.events.publish(conversationId, { type: "message", message: reply });
     if (collaborationRun) {
       this.trackCollaborationMessage(collaborationRun, reply.id);
-      this.recordCollaborationCallStart(collaborationRun, reply.id, agentId);
+      this.recordCollaborationCallStart(collaborationRun, reply.id, agentId, pendingCall);
     }
     await this.streamReply(reply, content, mentionedAgents, adapter, collaborationRun);
   }
@@ -469,6 +489,7 @@ export class AgentRuntime {
     agentId: string,
     content: string,
     collaborationRun?: CollaborationRun,
+    pendingCall?: CollaborationCallRecord,
   ): Promise<void> {
     const reply = createMessage({
       conversationId,
@@ -487,9 +508,10 @@ export class AgentRuntime {
       conversationId,
       isTyping: true,
     });
+    let call: CollaborationCallRecord | undefined;
     if (collaborationRun) {
       this.trackCollaborationMessage(collaborationRun, reply.id);
-      this.recordCollaborationCallStart(collaborationRun, reply.id, agentId);
+      call = this.recordCollaborationCallStart(collaborationRun, reply.id, agentId, pendingCall);
     }
     const startedAt = Date.now();
     let output = "";
@@ -514,6 +536,17 @@ export class AgentRuntime {
     if (runSignal?.aborted) abortWithRun();
     else runSignal?.addEventListener("abort", abortWithRun, { once: true });
     const { callTimeoutMinutes } = this.getA2ACollaborationSettings();
+    // The bus asks the permission gate with this threadId (it would otherwise
+    // generate an equivalent random one), so a confirm-mode wait on this call
+    // shows on its record. Observation only.
+    const a2aThreadId = randomUUID();
+    const unobserve =
+      collaborationRun && call
+        ? this.observeConfirmation(
+            a2aThreadId,
+            this.callConfirmationObserver(collaborationRun, call),
+          )
+        : undefined;
     try {
       const history = this.repository.listMessages(conversationId);
       for await (const chunk of this.a2aBus.call("user", agentId, content, {
@@ -521,6 +554,7 @@ export class AgentRuntime {
         history,
         signal: controller.signal,
         a2aCallTimeoutMs: callTimeoutMinutes * 60_000,
+        a2aThreadId,
       })) {
         if (collaborationRun) collaborationRun.lastActivityAt = Date.now();
         if (chunk.type === "text" || chunk.type === "task_step") {
@@ -566,6 +600,7 @@ export class AgentRuntime {
         cancelled ? "cancelled" : output ? "partial" : "error",
       );
     } finally {
+      unobserve?.();
       runSignal?.removeEventListener("abort", abortWithRun);
       this.controllers.delete(reply.id);
       this.events.publish(conversationId, {
@@ -611,14 +646,74 @@ export class AgentRuntime {
     // previously only A2A_CALL (via the bus) checked it, so `deny`/`confirm`
     // were silently ignored on the default mention path. Checked before the
     // round accounting so a denied hop does not consume collaboration budget.
-    const authorization = await this.authorizeA2A({
-      conversationId,
-      threadId: randomUUID(),
-      fromAgentId,
-      toAgentId,
-      message: content,
-      signal: collaborationRun?.controller.signal,
-    });
+    const threadId = randomUUID();
+    // While a confirm-mode wait is pending the target has no reply message
+    // yet, so the run shows a placeholder call for it (observation only).
+    let pendingCall: CollaborationCallRecord | undefined;
+    const unobserve = collaborationRun
+      ? this.observeConfirmation(threadId, {
+          onWait: (waitThreadId, since) => {
+            pendingCall = this.recordCollaborationCallAwaiting(
+              collaborationRun,
+              toAgentId,
+              waitThreadId,
+              since,
+            );
+          },
+          onSettle: (result) => {
+            if (!pendingCall) return;
+            if (result.approved)
+              this.recordCollaborationCallConfirmed(collaborationRun, pendingCall);
+            else this.discardCollaborationCall(collaborationRun, pendingCall);
+          },
+        })
+      : undefined;
+    let authorization: A2AAuthorizationResult;
+    try {
+      authorization = await this.authorizeA2A({
+        conversationId,
+        threadId,
+        fromAgentId,
+        toAgentId,
+        message: content,
+        signal: collaborationRun?.controller.signal,
+      });
+    } finally {
+      unobserve?.();
+    }
+    try {
+      await this.forwardApprovedAgentMessage(
+        conversationId,
+        fromAgentId,
+        toAgentId,
+        content,
+        authorization,
+        parentMessageId,
+        collaborationRun,
+        hop,
+        pendingCall,
+      );
+    } finally {
+      // An approved placeholder the target never adopted (round limit,
+      // unavailable target, failed preflight) is not a call: drop it so the
+      // run reads as it did before the wait was observable.
+      if (collaborationRun && pendingCall && pendingCall.messageId === threadId) {
+        this.discardCollaborationCall(collaborationRun, pendingCall);
+      }
+    }
+  }
+
+  private async forwardApprovedAgentMessage(
+    conversationId: string,
+    fromAgentId: string,
+    toAgentId: string,
+    content: string,
+    authorization: A2AAuthorizationResult,
+    parentMessageId: string | undefined,
+    collaborationRun: CollaborationRun | undefined,
+    hop: CollaborationHop | undefined,
+    pendingCall: CollaborationCallRecord | undefined,
+  ): Promise<void> {
     if (!authorization.approved) {
       logger.info(
         { conversationId, fromAgentId, toAgentId, reason: authorization.error },
@@ -683,7 +778,14 @@ export class AgentRuntime {
           maxRounds: collaborationRun.maxRounds,
         })
       : content;
-    await this.routeMessageToAgent(conversationId, toAgentId, routedContent, [], collaborationRun);
+    await this.routeMessageToAgent(
+      conversationId,
+      toAgentId,
+      routedContent,
+      [],
+      collaborationRun,
+      pendingCall,
+    );
     if (collaborationRun && hop) this.resolveForwardedHop(collaborationRun, hop);
   }
 
@@ -916,21 +1018,106 @@ export class AgentRuntime {
     run: CollaborationRun,
     messageId: string,
     agentId: string,
-  ): void {
+    pendingCall?: CollaborationCallRecord,
+  ): CollaborationCallRecord {
     const startedAt = Date.now();
-    run.calls.push({ messageId, agentId, round: run.roundsUsed, state: "running", startedAt });
+    const fields = {
+      messageId,
+      agentId,
+      round: run.roundsUsed,
+      state: "running" as const,
+      startedAt,
+    };
+    let call: CollaborationCallRecord;
+    if (pendingCall && run.calls.includes(pendingCall)) {
+      // The approved forward's placeholder becomes this reply's record.
+      call = Object.assign(pendingCall, fields);
+      delete call.awaitingConfirmation;
+    } else {
+      call = { ...fields };
+      run.calls.push(call);
+    }
     run.lastActivityAt = startedAt;
     this.scheduleCollaborationUpdate(run.conversationId);
+    return call;
+  }
+
+  /**
+   * A mention forward is waiting for the user's confirmation: show the target
+   * as a call in `awaiting_confirmation`. There is no reply message yet, so the
+   * placeholder's messageId is the confirmation threadId until it is adopted.
+   */
+  private recordCollaborationCallAwaiting(
+    run: CollaborationRun,
+    agentId: string,
+    threadId: string,
+    since: number,
+  ): CollaborationCallRecord {
+    const call: CollaborationCallRecord = {
+      messageId: threadId,
+      agentId,
+      // The round this forward would consume; set for real when adopted.
+      round: run.roundsUsed + 1,
+      state: "awaiting_confirmation",
+      startedAt: since,
+      awaitingConfirmation: { threadId, since },
+    };
+    run.calls.push(call);
+    run.lastActivityAt = since;
+    this.scheduleCollaborationUpdate(run.conversationId);
+    return call;
+  }
+
+  /** The user approved the wait: the call is running again. */
+  private recordCollaborationCallConfirmed(
+    run: CollaborationRun,
+    call: CollaborationCallRecord,
+  ): void {
+    if (call.state !== "awaiting_confirmation") return;
+    call.state = "running";
+    delete call.awaitingConfirmation;
+    run.lastActivityAt = Date.now();
+    this.scheduleCollaborationUpdate(run.conversationId);
+  }
+
+  /** Drop a placeholder call that never became an invocation. */
+  private discardCollaborationCall(run: CollaborationRun, call: CollaborationCallRecord): void {
+    const index = run.calls.indexOf(call);
+    if (index < 0) return;
+    run.calls.splice(index, 1);
+    this.scheduleCollaborationUpdate(run.conversationId);
+  }
+
+  /**
+   * Confirmation hooks for a call that already has a record (a remote-hub
+   * call asks the gate after it started): mark the wait, and on any outcome
+   * return to `running` so the call ends through its existing path.
+   */
+  private callConfirmationObserver(
+    run: CollaborationRun,
+    call: CollaborationCallRecord,
+  ): ConfirmationObserver {
+    return {
+      onWait: (threadId, since) => {
+        if (call.state !== "running") return;
+        call.state = "awaiting_confirmation";
+        call.awaitingConfirmation = { threadId, since };
+        run.lastActivityAt = since;
+        this.scheduleCollaborationUpdate(run.conversationId);
+      },
+      onSettle: () => this.recordCollaborationCallConfirmed(run, call),
+    };
   }
 
   private recordCollaborationCallEnd(
     run: CollaborationRun | undefined,
     messageId: string,
-    state: Exclude<CollaborationCallState, "running">,
+    state: Exclude<CollaborationCallState, "running" | "awaiting_confirmation">,
   ): void {
     const call = run?.calls.find((item) => item.messageId === messageId);
     if (!run || !call) return;
     call.state = state;
+    delete call.awaitingConfirmation;
     call.endedAt = Date.now();
     run.lastActivityAt = call.endedAt;
     this.scheduleCollaborationUpdate(run.conversationId);
@@ -959,7 +1146,9 @@ export class AgentRuntime {
     }
     if (call.state === "done") hop.outcome = "answered";
     else if (call.state === "cancelled") hop.outcome = "interrupted";
-    else if (call.state !== "running") hop.outcome = "error";
+    else if (call.state !== "running" && call.state !== "awaiting_confirmation") {
+      hop.outcome = "error";
+    }
   }
 
   private unansweredHops(run: CollaborationRun): UnansweredHop[] {
@@ -1285,7 +1474,9 @@ export class AgentRuntime {
     }
 
     const expiresAt = Date.now() + 30_000;
-    return new Promise<A2AAuthorizationResult>((resolve) => {
+    // Observation only: the decision below is returned untouched.
+    const observer = this.confirmationObservers.get(request.threadId);
+    const decision = new Promise<A2AAuthorizationResult>((resolve) => {
       const timeout = setTimeout(() => {
         const pending = this.pendingA2AConfirmations.get(request.threadId);
         if (!pending) return;
@@ -1309,6 +1500,8 @@ export class AgentRuntime {
       if (request.signal && abort) {
         request.signal.addEventListener("abort", abort, { once: true });
       }
+      // Marked before the event goes out, so a snapshot read on it shows the wait.
+      observer?.onWait(request.threadId, Date.now());
       this.events.publish(request.conversationId, {
         type: "a2a_confirmation_required",
         threadId: request.threadId,
@@ -1318,6 +1511,17 @@ export class AgentRuntime {
         expiresAt,
       });
     });
+    if (!observer) return decision;
+    return decision.then((result) => {
+      observer.onSettle(result);
+      return result;
+    });
+  }
+
+  /** Watch one confirm-mode wait; returns the unsubscribe. */
+  private observeConfirmation(threadId: string, observer: ConfirmationObserver): () => void {
+    this.confirmationObservers.set(threadId, observer);
+    return () => this.confirmationObservers.delete(threadId);
   }
 
   private clearPendingA2AConfirmation(

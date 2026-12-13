@@ -5,7 +5,14 @@
  * progress only — never message text or the user's objective.
  */
 
-export type CollaborationCallState = "running" | "done" | "partial" | "error" | "cancelled";
+/**
+ * `awaiting_confirmation`: the call is held by the A2A permission gate
+ * (`confirm` mode) until the user approves the forward. It returns to
+ * `running` once approved; a rejected or expired forward ends the way it
+ * did before this state existed.
+ */
+export type CollaborationCallState =
+  "running" | "awaiting_confirmation" | "done" | "partial" | "error" | "cancelled";
 export type CollaborationStopReason = "task_timeout" | "cancelled";
 
 /** One agent invocation that belongs to a run (round 0 = the user's first hop). */
@@ -16,6 +23,12 @@ export interface CollaborationCallRecord {
   state: CollaborationCallState;
   startedAt: number;
   endedAt?: number;
+  /**
+   * Present only while `state` is `awaiting_confirmation`: the pending
+   * confirmation's thread id (the `a2a_confirmation_required` event and
+   * `confirmA2A` key) and when the wait began.
+   */
+  awaitingConfirmation?: { threadId: string; since: number };
 }
 
 export interface CollaborationRunSnapshot {

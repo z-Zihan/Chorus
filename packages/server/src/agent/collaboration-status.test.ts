@@ -169,6 +169,28 @@ describe("buildCollaborationStatus", () => {
     expect(buildCollaborationStatus("conv-1", [run({ endedAt: T0 })], T0).active).toBe(false);
   });
 
+  it("reports a call awaiting the user's confirmation with a copied marker", () => {
+    const awaiting = {
+      messageId: "thread-1",
+      agentId: "callee",
+      round: 1,
+      state: "awaiting_confirmation" as const,
+      startedAt: T0 + 500,
+      awaitingConfirmation: { threadId: "thread-1", since: T0 + 500 },
+    };
+    const state = run({ roundsUsed: 0, calls: [awaiting] });
+    const snapshot = buildCollaborationRunSnapshot(state, T0 + 1_000);
+
+    expect(snapshot.state).toBe("running");
+    expect(snapshot.calls).toEqual([awaiting]);
+    // Waiting for the user does not count as a used round.
+    expect(snapshot.rounds.used).toBe(0);
+    const copied = snapshot.calls[0]?.awaitingConfirmation;
+    if (!copied) throw new Error("Missing awaiting marker");
+    copied.since = 0;
+    expect(awaiting.awaitingConfirmation.since).toBe(T0 + 500);
+  });
+
   it("returns a copy of call records so callers cannot mutate run state", () => {
     const state = run({
       calls: [{ messageId: "r1", agentId: "caller", round: 0, state: "running", startedAt: T0 }],
