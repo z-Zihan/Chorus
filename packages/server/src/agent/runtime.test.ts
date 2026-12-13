@@ -209,6 +209,170 @@ describe("AgentRuntime A2A permissions", () => {
     expect(blockedRouteNotices()).toEqual([]);
   });
 
+  /**
+   * Record the callee's call state in the run snapshot at every published
+   * event: "absent" while the run has no call for it, "no run" once the run is
+   * gone ("no run" too before it starts). Consecutive repeats are collapsed.
+   */
+  function traceCalleeCall() {
+    const trace: string[] = [];
+    const publish = events.publish.bind(events);
+    const spy = vi.spyOn(events, "publish").mockImplementation((id, payload) => {
+      const run = runtime.getCollaborationStatus(conversationId).runs[0];
+      const call = run?.calls.find((item) => item.agentId === "callee");
+      const state = !run ? "no run" : (call?.state ?? "absent");
+      if (trace.at(-1) !== state) trace.push(state);
+      return publish(id, payload);
+    });
+    return { trace, publish: spy };
+  }
+
+  function pushedCalleeCalls(publish: { mock: { calls: unknown[][] } }) {
+    return runUpdates(publish).flatMap((update) =>
+      (update.status.runs[0]?.calls ?? []).filter((call) => call.agentId === "callee"),
+    );
+  }
+
+  it("shows a mention forward held for confirmation as awaiting_confirmation, then running and done", async () => {
+    runtime.setA2APermission(conversationId, "confirm");
+    const caller = registry.getAdapter("caller");
+    const callee = registry.getAdapter("callee");
+    if (!caller || !callee) throw new Error("Missing test adapters");
+    const calleeGate = deferred();
+    vi.spyOn(caller, "handleMessage").mockImplementation(async function* () {
+      yield { type: "text", content: "@Callee 你好吗" };
+      yield { type: "done", content: "" };
+    });
+    vi.spyOn(callee, "handleMessage").mockImplementation(async function* () {
+      await calleeGate.promise;
+      yield { type: "text", content: "你好，我是 Callee。" };
+      yield { type: "done", content: "" };
+    });
+    const { trace, publish } = traceCalleeCall();
+
+    const task = runtime.handleUserMessage(conversationId, "问一下 Callee", [], "caller");
+    const threadId = await pendingConfirmationThreadId(publish);
+
+    const waiting = runtime
+      .getCollaborationStatus(conversationId)
+      .runs[0]?.calls.find((call) => call.agentId === "callee");
+    expect(waiting).toEqual({
+      messageId: threadId,
+      agentId: "callee",
+      round: 1,
+      state: "awaiting_confirmation",
+      startedAt: expect.any(Number),
+      awaitingConfirmation: { threadId, since: waiting?.startedAt },
+    });
+    // Entering the wait is a change point: it is pushed.
+    await vi.waitFor(() => {
+      expect(pushedCalleeCalls(publish)).toContainEqual(
+        expect.objectContaining({
+          state: "awaiting_confirmation",
+          awaitingConfirmation: { threadId, since: expect.any(Number) },
+        }),
+      );
+    });
+
+    expect(runtime.confirmA2A(threadId, true)).toBe(true);
+    // Leaving it is pushed too, and the placeholder became the reply's record.
+    await vi.waitFor(() => {
+      expect(pushedCalleeCalls(publish).at(-1)).toMatchObject({ state: "running", round: 1 });
+    });
+    const running = runtime
+      .getCollaborationStatus(conversationId)
+      .runs[0]?.calls.filter((call) => call.agentId === "callee");
+    expect(running).toHaveLength(1);
+    expect(running?.[0]?.awaitingConfirmation).toBeUndefined();
+    expect(running?.[0]?.messageId).not.toBe(threadId);
+    expect(
+      repository
+        .listAllMessages(conversationId)
+        .find((message) => message.id === running?.[0]?.messageId),
+    ).toMatchObject({ fromId: "callee", toType: "user" });
+
+    calleeGate.release();
+    await task;
+    expect(trace).toEqual([
+      "no run",
+      "absent",
+      "awaiting_confirmation",
+      "running",
+      "done",
+      "no run",
+    ]);
+  });
+
+  it("drops the awaiting placeholder when the user rejects the forward", async () => {
+    runtime.setA2APermission(conversationId, "confirm");
+    const { calleeInput } = mockMentioningCaller();
+    const { trace, publish } = traceCalleeCall();
+
+    const task = runtime.handleUserMessage(conversationId, "问一下 Callee", [], "caller");
+    const threadId = await pendingConfirmationThreadId(publish);
+    await vi.waitFor(() => {
+      expect(pushedCalleeCalls(publish)).toContainEqual(
+        expect.objectContaining({ state: "awaiting_confirmation" }),
+      );
+    });
+    runtime.confirmA2A(threadId, false);
+    await task;
+
+    // The existing outcome is unchanged: no call, a blocked-route notice.
+    expect(calleeInput()).toBe("");
+    expect(trace).toEqual(["no run", "absent", "awaiting_confirmation", "absent", "no run"]);
+    expect(blockedRouteNotices()).toEqual([
+      expect.objectContaining({
+        metadata: expect.objectContaining({ a2aBlockReason: "rejected" }),
+      }),
+    ]);
+    expect(runUpdates(publish).at(-1)?.status).toEqual({ conversationId, active: false, runs: [] });
+  });
+
+  it("drops the awaiting placeholder when the confirmation expires", async () => {
+    runtime.setA2APermission(conversationId, "confirm");
+    mockMentioningCaller();
+    const { trace, publish } = traceCalleeCall();
+    vi.useFakeTimers();
+    try {
+      const task = runtime.handleUserMessage(conversationId, "问一下 Callee", [], "caller");
+      await pendingConfirmationThreadId(publish);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(pushedCalleeCalls(publish)).toContainEqual(
+        expect.objectContaining({ state: "awaiting_confirmation" }),
+      );
+      await vi.advanceTimersByTimeAsync(30_000);
+      await task;
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(trace).toEqual(["no run", "absent", "awaiting_confirmation", "absent", "no run"]);
+    expect(blockedRouteNotices()).toEqual([
+      expect.objectContaining({ metadata: expect.objectContaining({ a2aBlockReason: "expired" }) }),
+    ]);
+  });
+
+  it("drops the awaiting placeholder when the user stops the run during the wait", async () => {
+    runtime.setA2APermission(conversationId, "confirm");
+    const { calleeInput } = mockMentioningCaller();
+    const { trace, publish } = traceCalleeCall();
+
+    const task = runtime.handleUserMessage(conversationId, "问一下 Callee", [], "caller");
+    const threadId = await pendingConfirmationThreadId(publish);
+    const rootId = runtime.getCollaborationStatus(conversationId).runs[0]?.initiator.messageId;
+    if (!rootId) throw new Error("Missing run");
+    runtime.cancel(rootId);
+    await task;
+
+    expect(calleeInput()).toBe("");
+    // Nothing is published between the stop and the run's end flush.
+    expect(trace).toEqual(["no run", "absent", "awaiting_confirmation", "no run"]);
+    // The wait is gone with the run: nothing is left to confirm.
+    expect(runtime.confirmA2A(threadId, true)).toBe(false);
+    expect(blockedRouteNotices()).toEqual([]);
+  });
+
   it("routes an agent output mention as a visible message in the same conversation", async () => {
     const caller = registry.getAdapter("caller");
     const callee = registry.getAdapter("callee");
@@ -1394,6 +1558,94 @@ describe("AgentRuntime remote-hub collaboration calls", () => {
     // A late abort would make the real router send a2a_cancel for a finished call.
     expect(remoteSignal().aborted).toBe(false);
     expect(replyOf(remoteId)).toMatchObject({ status: "done", content: "Schema looks right." });
+  });
+
+  async function nextConfirmationThreadId(
+    publish: { mock: { calls: unknown[][] } },
+    seen: Set<string>,
+  ) {
+    let threadId = "";
+    await vi.waitFor(() => {
+      const event = publish.mock.calls
+        .map((call) => call[1] as { type: string; threadId?: string })
+        .find(
+          (item) =>
+            item.type === "a2a_confirmation_required" && item.threadId && !seen.has(item.threadId),
+        );
+      if (!event?.threadId) throw new Error("No pending confirmation");
+      threadId = event.threadId;
+    });
+    seen.add(threadId);
+    return threadId;
+  }
+
+  function remoteCall() {
+    return runtime
+      .getCollaborationStatus(conversationId)
+      .runs[0]?.calls.find((call) => call.agentId === remoteId);
+  }
+
+  it("marks a running remote call as awaiting confirmation while the gate holds it", async () => {
+    runtime.setA2APermission(conversationId, "confirm");
+    callRemoteAgent.mockResolvedValue("Schema looks right.");
+    const publish = vi.spyOn(events, "publish");
+
+    const task = runtime.handleUserMessage(conversationId, "Review the schema", [], remoteId);
+    const threadId = await nextConfirmationThreadId(publish, new Set());
+    expect(remoteCall()).toMatchObject({
+      round: 0,
+      state: "awaiting_confirmation",
+      awaitingConfirmation: { threadId, since: expect.any(Number) },
+    });
+    // The record is the reply's own: the wait happens inside the call.
+    expect(remoteCall()?.messageId).toBe(replyOf(remoteId).id);
+    await vi.waitFor(() => {
+      const pushed = runUpdates(publish).flatMap((update) => update.status.runs[0]?.calls ?? []);
+      expect(pushed).toContainEqual(
+        expect.objectContaining({ agentId: remoteId, state: "awaiting_confirmation" }),
+      );
+    });
+
+    const seen: string[] = [];
+    callRemoteAgent.mockImplementation(async () => {
+      seen.push(remoteCall()?.state ?? "absent");
+      expect(remoteCall()?.awaitingConfirmation).toBeUndefined();
+      return "Schema looks right.";
+    });
+    runtime.confirmA2A(threadId, true);
+    await task;
+
+    expect(seen).toEqual(["running"]);
+    expect(replyOf(remoteId)).toMatchObject({ status: "done", content: "Schema looks right." });
+    const states = runUpdates(publish).flatMap((update) =>
+      (update.status.runs[0]?.calls ?? []).map((call) => call.state),
+    );
+    expect(states).toContain("awaiting_confirmation");
+  });
+
+  it("ends a rejected remote call the way it did before, as an error", async () => {
+    runtime.setA2APermission(conversationId, "confirm");
+    // The reply's typing-off event follows the call record's end: read the
+    // record's state there, before the run ends and drops it.
+    let stateAtReply: string | undefined;
+    const original = events.publish.bind(events);
+    const publish = vi.spyOn(events, "publish").mockImplementation((id, payload) => {
+      if (payload.type === "typing" && payload.agentId === remoteId && !payload.isTyping) {
+        stateAtReply = remoteCall()?.state;
+      }
+      return original(id, payload);
+    });
+
+    const task = runtime.handleUserMessage(conversationId, "Review the schema", [], remoteId);
+    const threadId = await nextConfirmationThreadId(publish, new Set());
+    expect(remoteCall()?.state).toBe("awaiting_confirmation");
+    runtime.confirmA2A(threadId, false);
+    await task;
+
+    expect(callRemoteAgent).not.toHaveBeenCalled();
+    expect(replyOf(remoteId).content).toBe("A2A 调用未获批准");
+    expect(stateAtReply).toBe("error");
+    expect(runUpdates(publish).at(-1)?.status.active).toBe(false);
   });
 
   it("leaves a remote call outside any collaboration run unchanged", async () => {

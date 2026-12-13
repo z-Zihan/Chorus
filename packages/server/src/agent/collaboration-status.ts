@@ -81,7 +81,12 @@ export function buildCollaborationRunSnapshot(
       remainingMs: Math.max(0, run.taskTimeoutMs - elapsedMs),
       callTimeoutMs: run.callTimeoutMs,
     },
-    calls: run.calls.map((call) => ({ ...call })),
+    calls: run.calls.map((call) => ({
+      ...call,
+      ...(call.awaitingConfirmation
+        ? { awaitingConfirmation: { ...call.awaitingConfirmation } }
+        : {}),
+    })),
     lastActivityAt: Math.max(run.lastActivityAt, lastCallActivity),
   };
 }

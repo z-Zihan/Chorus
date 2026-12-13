@@ -52,7 +52,8 @@ export function CollaborationStopButton({ stopping, label, onStop }: Collaborati
 
 /**
  * Compact progress of the open conversation's in-flight agent collaboration:
- * participants, round N/M, elapsed time and the stopping state. Rendered as an
+ * participants, round N/M, elapsed time, a forward waiting for the user's
+ * confirmation and the stopping state. Rendered as an
  * overlay at the top of the message area so showing/hiding it or the ticking
  * clock never reflows the message list. Hidden while inactive.
  */
@@ -81,6 +82,17 @@ export function CollaborationStatusStrip({
     .join(", ");
   const elapsed = formatCollaborationElapsed(run.time.elapsedMs + Math.max(0, now - receivedAt));
   const stopping = run.state === "stopping";
+  // Calls the A2A permission gate holds until the user confirms them. A
+  // stopping run is cancelling those waits, so it says "stopping" instead.
+  const awaitingNames = stopping
+    ? ""
+    : [
+        ...new Set(
+          run.calls
+            .filter((call) => call.state === "awaiting_confirmation")
+            .map((call) => agents.find((agent) => agent.id === call.agentId)?.name ?? call.agentId),
+        ),
+      ].join(", ");
 
   return (
     <div className="pointer-events-none absolute inset-x-0 top-2 z-10 flex justify-center px-4">
@@ -92,7 +104,7 @@ export function CollaborationStatusStrip({
       >
         <span
           aria-hidden="true"
-          className={`h-2 w-2 shrink-0 rounded-full ${stopping ? "bg-[var(--status-busy)]" : "bg-[var(--status-online)]"}`}
+          className={`h-2 w-2 shrink-0 rounded-full ${stopping || awaitingNames ? "bg-[var(--status-busy)]" : "bg-[var(--status-online)]"}`}
         />
         {/* Announced politely on meaningful changes only; the clock lives outside. */}
         <span role="status" className="flex min-w-0 items-center gap-2">
@@ -107,6 +119,14 @@ export function CollaborationStatusStrip({
           <span className="shrink-0 whitespace-nowrap">
             {t("collaborationStatus.round", { used: run.rounds.used, max: run.rounds.max })}
           </span>
+          {awaitingNames && (
+            <span
+              data-testid="collaboration-awaiting-confirmation"
+              className="max-w-[16rem] shrink-0 truncate font-medium text-[var(--text-primary)]"
+            >
+              {t("collaborationStatus.awaitingConfirmation", { names: awaitingNames })}
+            </span>
+          )}
           {stopping && (
             <span className="shrink-0 whitespace-nowrap font-medium text-[var(--text-primary)]">
               {t(`collaborationStatus.stopping.${run.stopReason ?? "unknown"}`)}

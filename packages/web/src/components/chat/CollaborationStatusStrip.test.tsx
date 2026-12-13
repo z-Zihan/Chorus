@@ -117,6 +117,77 @@ describe("CollaborationStatusStrip", () => {
     expect(html).toContain("正在停止：已达时间上限");
   });
 
+  function awaitingCall(agentId: string, messageId = `thread-${agentId}`) {
+    return {
+      messageId,
+      agentId,
+      round: 3,
+      state: "awaiting_confirmation" as const,
+      startedAt: 1,
+      awaitingConfirmation: { threadId: messageId, since: 1 },
+    };
+  }
+
+  it("says which agent is waiting for the user's confirmation", () => {
+    const html = render(
+      status({
+        calls: [
+          { messageId: "r1", agentId: "agent-claude", round: 0, state: "done", startedAt: 1 },
+          awaitingCall("agent-codex"),
+        ],
+      }),
+    );
+
+    expect(html).toContain("Waiting for your confirmation: Codex");
+    // Inside the polite live region, so the change is announced.
+    expect(html).toMatch(/role="status"[^]*Waiting for your confirmation: Codex/u);
+    // The strip keeps its name and fixed-height single row.
+    expect(html).toContain('aria-label="Agent collaboration in progress"');
+    expect(html).toContain("h-8");
+  });
+
+  it("lists each waiting agent once and falls back to its id", () => {
+    const html = render(
+      status({
+        calls: [
+          awaitingCall("agent-codex", "t1"),
+          awaitingCall("agent-codex", "t2"),
+          awaitingCall("agent-unknown"),
+        ],
+      }),
+    );
+
+    expect(html).toContain("Waiting for your confirmation: Codex, agent-unknown");
+  });
+
+  it("shows no confirmation text without a waiting call, or while stopping", () => {
+    const running = render(
+      status({
+        calls: [
+          { messageId: "r1", agentId: "agent-claude", round: 0, state: "running", startedAt: 1 },
+        ],
+      }),
+    );
+    const stopping = render(
+      status({ state: "stopping", stopReason: "cancelled", calls: [awaitingCall("agent-codex")] }),
+    );
+
+    expect(running).not.toContain("Waiting for your confirmation");
+    expect(running).not.toContain("collaboration-awaiting-confirmation");
+    expect(stopping).not.toContain("Waiting for your confirmation");
+    expect(stopping).toContain("Stopping: cancelled");
+  });
+
+  it("has Chinese confirmation copy", async () => {
+    await i18n.changeLanguage("zh-CN");
+    const html = render(status({ calls: [awaitingCall("agent-codex")] }));
+    const none = render(status());
+    await i18n.changeLanguage("en");
+
+    expect(html).toContain("等待你确认：Codex");
+    expect(none).not.toContain("等待你确认");
+  });
+
   it("offers a named stop button only when a stop handler is wired", () => {
     expect(render(status())).not.toContain("<button");
 

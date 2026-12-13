@@ -72,6 +72,7 @@
     "label": "Agent collaboration in progress",
     "participants": "Participants: {{names}}",
     "round": "Round {{used}}/{{max}}",
+    "awaitingConfirmation": "Waiting for your confirmation: {{names}}",
     "elapsed": "Elapsed time {{time}}",
     "stop": "Stop collaboration",
     "stopPending": "Stopping…",
