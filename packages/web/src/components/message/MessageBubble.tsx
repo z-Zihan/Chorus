@@ -10,6 +10,7 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { useTranslation } from "react-i18next";
 import { AgentAvatar } from "@/components/agent/AgentAvatar";
+import { normalizeLanguage } from "@/i18n";
 import { formatMessageTime } from "@/lib/date";
 import { voiceColor } from "@/lib/agentColor";
 import type { Message } from "@/store/chatStore";
@@ -104,18 +105,29 @@ export function MessageBubble({
   isGroup = false,
   showHeader = true,
 }: Props) {
-  const { t } = useTranslation(["common", "chat"]);
+  const {
+    t,
+    i18n: { language },
+  } = useTranslation(["common", "chat"]);
   const [isExpanded, setIsExpanded] = useState(false);
   const isUser = message.fromType === "user";
   const isError = message.status === "error";
   const isPartial = message.status === "partial";
   const isStreaming = message.status === "streaming";
   const isSending = isUser && message.status === "sending";
-  const isLongMessage = message.content.length > LONG_MESSAGE_THRESHOLD;
-  const displayedContent =
-    isLongMessage && !isExpanded
-      ? `${message.content.slice(0, COLLAPSED_MESSAGE_LENGTH)}…`
+  // A reply stopped before producing text stores the server's fixed (Chinese)
+  // stop text as its body; the flag lets non-Chinese UIs show it in their own
+  // language. Flagged partial replies keep their real output. Unflagged
+  // history is never matched by text and renders as stored.
+  const content =
+    isError &&
+    message.metadata?.generationStopped === true &&
+    normalizeLanguage(language) !== "zh-CN"
+      ? t("chat:generationStopped")
       : message.content;
+  const isLongMessage = content.length > LONG_MESSAGE_THRESHOLD;
+  const displayedContent =
+    isLongMessage && !isExpanded ? `${content.slice(0, COLLAPSED_MESSAGE_LENGTH)}…` : content;
 
   // System message — centered gray text
   if (message.fromType === "agent" && message.content.startsWith("[system]")) {

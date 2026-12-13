@@ -3,6 +3,7 @@ import type {
   A2ACollaborationSettings,
   AppConfig,
   Message,
+  MessageMetadata,
   MessageStatus,
   StreamChunk,
 } from "@chorus/shared";
@@ -56,6 +57,12 @@ export const DEFAULT_A2A_TASK_TIMEOUT_MS = 20 * 60_000;
 export const A2A_RUN_UPDATE_THROTTLE_MS = 250;
 /** Body of a reply the user (or its collaboration run) stopped before it produced text. */
 const GENERATION_STOPPED_TEXT = "生成已停止";
+/**
+ * Marks a reply the user (or the run's stop) cut short. The stored body keeps
+ * GENERATION_STOPPED_TEXT when nothing was generated; clients use this flag,
+ * not the text, to show the notice in the UI language.
+ */
+const STOPPED_METADATA = { generationStopped: true } as const satisfies MessageMetadata;
 const A2A_MAX_ROUNDS_SETTING = "a2a.maxRounds";
 const A2A_CALL_TIMEOUT_MINUTES_SETTING = "a2a.callTimeoutMinutes";
 
@@ -557,7 +564,15 @@ export class AgentRuntime {
       } else {
         logger.error({ err: error, conversationId, agentId }, "Remote agent call failed");
       }
-      this.finish(reply, output || detail, output ? "partial" : "error", [], startedAt, agentId);
+      this.finish(
+        reply,
+        output || detail,
+        output ? "partial" : "error",
+        [],
+        startedAt,
+        agentId,
+        stopped ? STOPPED_METADATA : undefined,
+      );
       const cancelled =
         controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError");
       this.recordCollaborationCallEnd(
@@ -822,7 +837,15 @@ export class AgentRuntime {
         messageId: reply.id,
         chunk: errorChunk,
       });
-      this.finish(reply, output || detail, status, chunks, startedAt, adapter.id);
+      this.finish(
+        reply,
+        output || detail,
+        status,
+        chunks,
+        startedAt,
+        adapter.id,
+        cancelled ? STOPPED_METADATA : undefined,
+      );
       this.recordCollaborationCallEnd(
         collaborationRun,
         reply.id,
@@ -1199,6 +1222,7 @@ export class AgentRuntime {
     chunks: StreamChunk[],
     startedAt: number,
     agentId: string,
+    extraMetadata?: MessageMetadata,
   ): void {
     const finalMessage: Message = {
       ...reply,
@@ -1208,6 +1232,7 @@ export class AgentRuntime {
         model: this.registry.get(agentId)?.model,
         durationMs: Date.now() - startedAt,
         chunks,
+        ...extraMetadata,
       },
     };
     this.repository.updateMessage(reply.id, content, status, finalMessage.metadata);
