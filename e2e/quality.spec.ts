@@ -812,7 +812,11 @@ test("group collaboration status strip is named, compact and passes the axe gate
     round: 3,
     state: "awaiting_confirmation",
     startedAt: Date.now() - 2_000,
-    awaitingConfirmation: { threadId: "fixture-confirm-thread", since: Date.now() - 2_000 },
+    awaitingConfirmation: {
+      threadId: "fixture-confirm-thread",
+      since: Date.now() - 2_000,
+      expiresAt: Date.now() + 23_000,
+    },
   };
   pushRunUpdate({
     conversationId: "fixture-group",
@@ -821,12 +825,19 @@ test("group collaboration status strip is named, compact and passes the axe gate
   });
   await expect(strip.getByRole("status")).toContainText("等待你确认：Fixture Codex");
   await expect(strip.getByRole("status")).toContainText("第 2/12 轮");
+  // The seconds left tick in their own silent element, not in the live region.
+  const countdown = strip.getByTestId("collaboration-confirmation-countdown");
+  await expect(countdown).toHaveText(/^· 剩余 (1\d|2[0-3]) 秒$/u);
+  await expect(countdown).toHaveAttribute("aria-live", "off");
+  await expect(strip.getByRole("status")).not.toContainText("剩余");
+  await expect(strip).toHaveAccessibleName("Agent 协作进行中");
   expect((await strip.boundingBox())?.height).toBeLessThanOrEqual(32);
   await expectNoSeriousAxeViolations(page);
 
   // Once the forward is confirmed the call is running again and the text goes.
   pushRunUpdate({ conversationId: "fixture-group", active: true, runs: [runningRun] });
   await expect(strip.getByRole("status")).not.toContainText("等待你确认");
+  await expect(countdown).toHaveCount(0);
   await expect(strip).toBeVisible();
 
   // Switching to a conversation without a run hides the strip. (The DM row's

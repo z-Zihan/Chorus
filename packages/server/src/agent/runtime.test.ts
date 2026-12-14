@@ -27,6 +27,15 @@ const STOPPED_REPLY = {
   metadata: expect.objectContaining({ generationStopped: true }),
 };
 
+/** The `expiresAt` the `a2a_confirmation_required` event announced for a thread. */
+function confirmationEventExpiresAt(publish: { mock: { calls: unknown[][] } }, threadId: string) {
+  const event = publish.mock.calls
+    .map((call) => call[1] as { type: string; threadId?: string; expiresAt?: number })
+    .find((item) => item.type === "a2a_confirmation_required" && item.threadId === threadId);
+  if (typeof event?.expiresAt !== "number") throw new Error("No confirmation event");
+  return event.expiresAt;
+}
+
 describe("AgentRuntime A2A permissions", () => {
   let database: DatabaseContext;
   let repository: Repository;
@@ -262,14 +271,24 @@ describe("AgentRuntime A2A permissions", () => {
       round: 1,
       state: "awaiting_confirmation",
       startedAt: expect.any(Number),
-      awaitingConfirmation: { threadId, since: waiting?.startedAt },
+      awaitingConfirmation: {
+        threadId,
+        since: waiting?.startedAt,
+        expiresAt: confirmationEventExpiresAt(publish, threadId),
+      },
     });
+    // The marker's expiry is the pending confirmation's 30 s timeout.
+    expect(waiting?.awaitingConfirmation?.expiresAt).toBe((waiting?.startedAt ?? 0) + 30_000);
     // Entering the wait is a change point: it is pushed.
     await vi.waitFor(() => {
       expect(pushedCalleeCalls(publish)).toContainEqual(
         expect.objectContaining({
           state: "awaiting_confirmation",
-          awaitingConfirmation: { threadId, since: expect.any(Number) },
+          awaitingConfirmation: {
+            threadId,
+            since: expect.any(Number),
+            expiresAt: confirmationEventExpiresAt(publish, threadId),
+          },
         }),
       );
     });
@@ -336,12 +355,24 @@ describe("AgentRuntime A2A permissions", () => {
     vi.useFakeTimers();
     try {
       const task = runtime.handleUserMessage(conversationId, "问一下 Callee", [], "caller");
-      await pendingConfirmationThreadId(publish);
+      const threadId = await pendingConfirmationThreadId(publish);
       await vi.advanceTimersByTimeAsync(1_000);
       expect(pushedCalleeCalls(publish)).toContainEqual(
         expect.objectContaining({ state: "awaiting_confirmation" }),
       );
-      await vi.advanceTimersByTimeAsync(30_000);
+      const calleeCall = () =>
+        runtime
+          .getCollaborationStatus(conversationId)
+          .runs[0]?.calls.find((call) => call.agentId === "callee");
+      // The marker announces the moment the gate gives up: still waiting
+      // 1 ms before it, gone at it.
+      const expiresAt = calleeCall()?.awaitingConfirmation?.expiresAt;
+      if (expiresAt === undefined) throw new Error("Missing expiresAt");
+      expect(expiresAt).toBe(confirmationEventExpiresAt(publish, threadId));
+      await vi.advanceTimersByTimeAsync(expiresAt - Date.now() - 1);
+      expect(calleeCall()?.state).toBe("awaiting_confirmation");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(calleeCall()).toBeUndefined();
       await task;
     } finally {
       vi.useRealTimers();
@@ -1595,7 +1626,11 @@ describe("AgentRuntime remote-hub collaboration calls", () => {
     expect(remoteCall()).toMatchObject({
       round: 0,
       state: "awaiting_confirmation",
-      awaitingConfirmation: { threadId, since: expect.any(Number) },
+      awaitingConfirmation: {
+        threadId,
+        since: expect.any(Number),
+        expiresAt: confirmationEventExpiresAt(publish, threadId),
+      },
     });
     // The record is the reply's own: the wait happens inside the call.
     expect(remoteCall()?.messageId).toBe(replyOf(remoteId).id);
