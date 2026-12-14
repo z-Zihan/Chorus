@@ -1,10 +1,12 @@
-import type { AppConfig } from "@chorus/shared";
+import type { AppConfig, StreamChunk } from "@chorus/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDatabase, type DatabaseContext } from "../db";
 import type { HubMessageRouter } from "../hub/message-router";
 import type { RelayClient } from "../hub/relay-client";
 import { Repository } from "../db/repository";
 import { EventHub, type ServerEventPayload } from "../ws/events";
+import type { A2ABus } from "./a2a-bus";
+import type { A2APreApproval, A2APreApprovals } from "./pre-approvals";
 import { AgentRegistry } from "./registry";
 import { AgentRuntime, DEFAULT_A2A_TASK_TIMEOUT_MS } from "./runtime";
 
@@ -1646,6 +1648,231 @@ describe("AgentRuntime remote-hub collaboration calls", () => {
     expect(replyOf(remoteId).content).toBe("A2A 调用未获批准");
     expect(stateAtReply).toBe("error");
     expect(runUpdates(publish).at(-1)?.status.active).toBe(false);
+  });
+
+  function confirmationRequests(publish: { mock: { calls: unknown[][] } }) {
+    return publish.mock.calls
+      .map((call) => call[1] as ServerEventPayload)
+      .flatMap((event) => (event.type === "a2a_confirmation_required" ? [event] : []));
+  }
+
+  /**
+   * The remote call's state in the run snapshot at every published event
+   * ("absent" before it exists, "no run" outside the run); repeats collapsed.
+   */
+  function traceRemoteCall() {
+    const trace: string[] = [];
+    const original = events.publish.bind(events);
+    const publish = vi.spyOn(events, "publish").mockImplementation((id, payload) => {
+      const run = runtime.getCollaborationStatus(conversationId).runs[0];
+      const state = !run ? "no run" : (remoteCall()?.state ?? "absent");
+      if (trace.at(-1) !== state) trace.push(state);
+      return original(id, payload);
+    });
+    return { trace, publish };
+  }
+
+  function blockedNotices() {
+    return repository
+      .listAllMessages(conversationId)
+      .filter((message) => message.metadata?.systemNotice === "a2a_route_blocked");
+  }
+
+  function bus() {
+    return (runtime as unknown as { a2aBus: A2ABus }).a2aBus;
+  }
+
+  async function drain(stream: AsyncGenerator<StreamChunk>) {
+    const chunks: StreamChunk[] = [];
+    for await (const chunk of stream) chunks.push(chunk);
+    return chunks;
+  }
+
+  it("asks once when a confirm-mode mention forward goes to a remote agent, then calls it", async () => {
+    runtime.setA2APermission(conversationId, "confirm");
+    callRemoteAgent.mockResolvedValue("Schema looks right.");
+    reply("caller", `@${remoteId} review the schema`);
+    const { trace, publish } = traceRemoteCall();
+
+    const task = runtime.handleUserMessage(conversationId, "Verify the migration", [], "caller");
+    const threadId = await nextConfirmationThreadId(publish, new Set());
+    // Run updates are coalesced: let the wait reach the client before answering.
+    await vi.waitFor(() => {
+      const pushed = runUpdates(publish).flatMap((update) => update.status.runs[0]?.calls ?? []);
+      expect(pushed).toContainEqual(
+        expect.objectContaining({ agentId: remoteId, state: "awaiting_confirmation" }),
+      );
+    });
+    expect(runtime.confirmA2A(threadId, true)).toBe(true);
+    await task;
+
+    // The one question is the mention's own (Caller → Reviewer).
+    expect(confirmationRequests(publish)).toEqual([
+      expect.objectContaining({ threadId, from: "caller", to: remoteId }),
+    ]);
+    expect(callRemoteAgent).toHaveBeenCalledTimes(1);
+    expect(replyOf(remoteId)).toMatchObject({ status: "done", content: "Schema looks right." });
+    // awaiting_confirmation shows exactly once, then the call runs and ends.
+    expect(trace).toEqual([
+      "no run",
+      "absent",
+      "awaiting_confirmation",
+      "running",
+      "done",
+      "no run",
+    ]);
+    const waits = runUpdates(publish).flatMap((update) =>
+      (update.status.runs[0]?.calls ?? []).flatMap((call) =>
+        call.awaitingConfirmation ? [call.awaitingConfirmation.threadId] : [],
+      ),
+    );
+    expect(new Set(waits)).toEqual(new Set([threadId]));
+    expect(unansweredNotice()).toBeUndefined();
+  });
+
+  it("asks once and blocks the remote forward when the user rejects it", async () => {
+    runtime.setA2APermission(conversationId, "confirm");
+    reply("caller", `@${remoteId} review the schema`);
+    const publish = vi.spyOn(events, "publish");
+
+    const task = runtime.handleUserMessage(conversationId, "Verify the migration", [], "caller");
+    runtime.confirmA2A(await nextConfirmationThreadId(publish, new Set()), false);
+    await task;
+
+    expect(confirmationRequests(publish)).toHaveLength(1);
+    expect(callRemoteAgent).not.toHaveBeenCalled();
+    expect(blockedNotices()).toEqual([
+      expect.objectContaining({
+        metadata: expect.objectContaining({ a2aBlockReason: "rejected" }),
+      }),
+    ]);
+    expect(
+      repository.listAllMessages(conversationId).some((message) => message.fromId === remoteId),
+    ).toBe(false);
+  });
+
+  it("still blocks a remote mention forward in deny mode without asking", async () => {
+    runtime.setA2APermission(conversationId, "deny");
+    reply("caller", `@${remoteId} review the schema`);
+    const publish = vi.spyOn(events, "publish");
+
+    await runtime.handleUserMessage(conversationId, "Verify the migration", [], "caller");
+
+    expect(confirmationRequests(publish)).toHaveLength(0);
+    expect(callRemoteAgent).not.toHaveBeenCalled();
+    expect(blockedNotices()).toEqual([
+      expect.objectContaining({
+        metadata: expect.objectContaining({ a2aBlockReason: "denied" }),
+      }),
+    ]);
+  });
+
+  it("still asks for an adapter's own A2A_CALL to a remote agent in confirm mode", async () => {
+    runtime.setA2APermission(conversationId, "confirm");
+    callRemoteAgent.mockResolvedValue("Schema looks right.");
+    vi.spyOn(adapter("caller"), "handleMessage").mockImplementation(async function* (_m, context) {
+      // What a tool-style A2A_CALL does: the adapter calls the bus itself.
+      if (!context.a2aBus) throw new Error("No bus in the adapter context");
+      const chunks = await drain(
+        context.a2aBus.call("caller", remoteId, "review the schema", context),
+      );
+      yield { type: "text", content: chunks.map((chunk) => chunk.content).join("") };
+      yield { type: "done", content: "" };
+    });
+    const publish = vi.spyOn(events, "publish");
+
+    const task = runtime.handleUserMessage(conversationId, "Verify the migration", [], "caller");
+    const threadId = await nextConfirmationThreadId(publish, new Set());
+    expect(callRemoteAgent).not.toHaveBeenCalled();
+    runtime.confirmA2A(threadId, true);
+    await task;
+
+    expect(confirmationRequests(publish)).toEqual([
+      expect.objectContaining({ from: "caller", to: remoteId }),
+    ]);
+    expect(callRemoteAgent).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not let a forward's pre-approval approve a later call, to it or another target", async () => {
+    runtime.setA2APermission(conversationId, "confirm");
+    callRemoteAgent.mockResolvedValue("Schema looks right.");
+    reply("caller", `@${remoteId} review the schema`);
+    const original = bus().call.bind(bus());
+    const handed: A2APreApproval[] = [];
+    vi.spyOn(bus(), "call").mockImplementation((from, to, message, context, options) => {
+      if (options?.preApproval) handed.push(options.preApproval);
+      return original(from, to, message, context, options);
+    });
+    const publish = vi.spyOn(events, "publish");
+    const seen = new Set<string>();
+
+    const task = runtime.handleUserMessage(conversationId, "Verify the migration", [], "caller");
+    runtime.confirmA2A(await nextConfirmationThreadId(publish, seen), true);
+    await task;
+    expect(handed).toHaveLength(1);
+    const [token] = handed;
+    if (!token) throw new Error("No pre-approval reached the bus");
+
+    // Replayed after its forward — same target, then another target: both ask.
+    for (const target of [remoteId, "callee"]) {
+      const replay = drain(
+        bus().call(
+          "user",
+          target,
+          "again",
+          { conversationId, history: [] },
+          { preApproval: token },
+        ),
+      );
+      runtime.confirmA2A(await nextConfirmationThreadId(publish, seen), false);
+      expect(await replay).toEqual([
+        expect.objectContaining({ type: "error", content: "A2A 调用未获批准" }),
+      ]);
+    }
+    expect(confirmationRequests(publish)).toHaveLength(3);
+    expect(callRemoteAgent).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not let a live pre-approval for one target approve a call to another", async () => {
+    runtime.setA2APermission(conversationId, "confirm");
+    reply("caller", "@Callee confirm the index");
+    const issue = vi.spyOn(
+      (runtime as unknown as { preApprovals: A2APreApprovals }).preApprovals,
+      "issue",
+    );
+    let release = () => {};
+    let calleeStarted = false;
+    vi.spyOn(adapter("callee"), "handleMessage").mockImplementation(async function* () {
+      calleeStarted = true;
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      yield { type: "done", content: "" };
+    });
+    const publish = vi.spyOn(events, "publish");
+    const seen = new Set<string>();
+
+    const task = runtime.handleUserMessage(conversationId, "Verify the migration", [], "caller");
+    runtime.confirmA2A(await nextConfirmationThreadId(publish, seen), true);
+    await vi.waitFor(() => expect(calleeStarted).toBe(true));
+    // Issued for Callee and still live while Callee works; presented for Reviewer.
+    const token = issue.mock.results[0]?.value as A2APreApproval;
+    const misuse = drain(
+      bus().call(
+        "user",
+        remoteId,
+        "sneak",
+        { conversationId, history: [] },
+        { preApproval: token },
+      ),
+    );
+    runtime.confirmA2A(await nextConfirmationThreadId(publish, seen), false);
+    await misuse;
+    release();
+    await task;
+
+    expect(confirmationRequests(publish)).toHaveLength(2);
+    expect(callRemoteAgent).not.toHaveBeenCalled();
   });
 
   it("leaves a remote call outside any collaboration run unchanged", async () => {

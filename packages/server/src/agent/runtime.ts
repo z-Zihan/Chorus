@@ -27,6 +27,7 @@ import {
 } from "./a2a-bus";
 import { AdapterMetrics, type AgentMetrics } from "./metrics";
 import { A2APermissions, type A2APermissionMode } from "./permissions";
+import { A2APreApprovals, type A2APreApproval } from "./pre-approvals";
 import type { AgentRegistry } from "./registry";
 import { logger } from "../utils/logger";
 import type { HubMessageRouter } from "../hub/message-router";
@@ -145,6 +146,8 @@ export class AgentRuntime {
   private readonly collaborationUpdateTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly a2aBus: A2ABus;
   private readonly a2aPermissions: A2APermissions;
+  /** Forwards the gate already approved, redeemable once by the bus's own gate check. */
+  private readonly preApprovals = new A2APreApprovals();
   private readonly metrics = new AdapterMetrics();
 
   constructor(
@@ -416,6 +419,8 @@ export class AgentRuntime {
     collaborationRun?: CollaborationRun,
     /** An approved forward's placeholder call, adopted as this reply's record. */
     pendingCall?: CollaborationCallRecord,
+    /** The gate's approval of the forward that led here (remote targets only). */
+    preApproval?: A2APreApproval,
   ): Promise<void> {
     const remoteHubId = this.registry.getRemoteAgentHub(agentId);
     if (remoteHubId) {
@@ -425,6 +430,7 @@ export class AgentRuntime {
         content,
         collaborationRun,
         pendingCall,
+        preApproval,
       );
       return;
     }
@@ -490,6 +496,10 @@ export class AgentRuntime {
    * reply: stopping the run (user cancel, task wall clock) aborts the call, and
    * cancelling this reply stops the whole run. The abort reaches the remote
    * Hub as an a2a_cancel sent by the HubMessageRouter.
+   *
+   * The bus asks the A2A permission gate for this call. When it continues a
+   * mention forward the gate already approved, `preApproval` lets that check
+   * accept the user's answer instead of asking a second time.
    */
   private async routeMessageToRemoteAgent(
     conversationId: string,
@@ -497,6 +507,7 @@ export class AgentRuntime {
     content: string,
     collaborationRun?: CollaborationRun,
     pendingCall?: CollaborationCallRecord,
+    preApproval?: A2APreApproval,
   ): Promise<void> {
     const reply = createMessage({
       conversationId,
@@ -556,13 +567,19 @@ export class AgentRuntime {
         : undefined;
     try {
       const history = this.repository.listMessages(conversationId);
-      for await (const chunk of this.a2aBus.call("user", agentId, content, {
-        conversationId,
-        history,
-        signal: controller.signal,
-        a2aCallTimeoutMs: callTimeoutMinutes * 60_000,
-        a2aThreadId,
-      })) {
+      for await (const chunk of this.a2aBus.call(
+        "user",
+        agentId,
+        content,
+        {
+          conversationId,
+          history,
+          signal: controller.signal,
+          a2aCallTimeoutMs: callTimeoutMinutes * 60_000,
+          a2aThreadId,
+        },
+        { preApproval },
+      )) {
         if (collaborationRun) collaborationRun.lastActivityAt = Date.now();
         if (chunk.type === "text" || chunk.type === "task_step") {
           output += chunk.content;
@@ -696,6 +713,13 @@ export class AgentRuntime {
     } finally {
       unobserve?.();
     }
+    // The user (or the policy) just approved this forward. If the target is on
+    // another Hub, the bus asks the same gate again for the same hop; this
+    // single-use, target-scoped token lets that check accept this answer. It
+    // never leaves the server and is revoked once this forward ends.
+    const preApproval = authorization.approved
+      ? this.preApprovals.issue({ conversationId, toAgentId })
+      : undefined;
     try {
       await this.forwardApprovedAgentMessage(
         conversationId,
@@ -707,8 +731,10 @@ export class AgentRuntime {
         collaborationRun,
         hop,
         pendingCall,
+        preApproval,
       );
     } finally {
+      if (preApproval) this.preApprovals.revoke(preApproval);
       // An approved placeholder the target never adopted (round limit,
       // unavailable target, failed preflight) is not a call: drop it so the
       // run reads as it did before the wait was observable.
@@ -728,6 +754,7 @@ export class AgentRuntime {
     collaborationRun: CollaborationRun | undefined,
     hop: CollaborationHop | undefined,
     pendingCall: CollaborationCallRecord | undefined,
+    preApproval: A2APreApproval | undefined,
   ): Promise<void> {
     if (!authorization.approved) {
       logger.info(
@@ -800,6 +827,7 @@ export class AgentRuntime {
       [],
       collaborationRun,
       pendingCall,
+      preApproval,
     );
     if (collaborationRun && hop) this.resolveForwardedHop(collaborationRun, hop);
   }
@@ -1496,6 +1524,14 @@ export class AgentRuntime {
     if (mode === "deny") return { approved: false, error: "A2A 调用已被禁用", reason: "denied" };
     if (request.signal?.aborted) {
       return { approved: false, error: "A2A 调用未获批准", reason: "cancelled" };
+    }
+    // The same forward was confirmed a moment ago at the mention gate and the
+    // runtime handed the bus that approval: don't ask the user twice. Only the
+    // wait is skipped — `deny` and an aborted request are still refused above,
+    // and a token that is unknown, spent or out of scope falls through to a
+    // normal confirmation.
+    if (request.preApproval && this.preApprovals.redeem(request.preApproval, request)) {
+      return { approved: true };
     }
 
     const expiresAt = Date.now() + 30_000;

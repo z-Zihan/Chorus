@@ -6,6 +6,7 @@ import { logger } from "../utils/logger";
 import type { HubMessageRouter } from "../hub/message-router";
 import type { RelayClient } from "../hub/relay-client";
 import { buildAgentHandoff, findLatestUserObjective } from "./handoff";
+import type { A2APreApproval } from "./pre-approvals";
 
 export interface A2ABusOptions {
   maxDepth: number;
@@ -20,6 +21,18 @@ export interface A2AAuthorizationRequest {
   toAgentId: string;
   message: string;
   signal?: AbortSignal;
+  /** Set only by the runtime's own forward; see {@link A2ACallOptions}. */
+  preApproval?: A2APreApproval;
+}
+
+/**
+ * Server-internal options for one bus call. Not part of `A2ABusLike` or
+ * `ConversationContext`, so adapters and remote peers can neither set nor
+ * receive them, and they are not forwarded to nested or cross-Hub calls.
+ */
+export interface A2ACallOptions {
+  /** The gate already approved this exact forward; the gate may redeem it once. */
+  preApproval?: A2APreApproval;
 }
 
 /**
@@ -77,6 +90,7 @@ export class A2ABus implements A2ABusLike {
     toAgentId: string,
     message: string,
     context: ConversationContext,
+    options: A2ACallOptions = {},
   ): AsyncGenerator<StreamChunk> {
     const stack = context.callStack ?? [fromAgentId];
     const threadId = context.a2aThreadId ?? randomUUID();
@@ -99,6 +113,7 @@ export class A2ABus implements A2ABusLike {
       toAgentId,
       message,
       signal: context.signal,
+      preApproval: options.preApproval,
     });
     if (authorization && !authorization.approved) {
       yield {
