@@ -5,6 +5,7 @@ import i18n from "@/i18n";
 import {
   CollaborationStatusStrip,
   CollaborationStopButton,
+  confirmationSecondsLeft,
   formatCollaborationElapsed,
 } from "./CollaborationStatusStrip";
 
@@ -117,16 +118,104 @@ describe("CollaborationStatusStrip", () => {
     expect(html).toContain("正在停止：已达时间上限");
   });
 
-  function awaitingCall(agentId: string, messageId = `thread-${agentId}`) {
+  /** The fixture snapshot's server time: time.startedAt + time.elapsedMs. */
+  const SERVER_NOW = 1 + 65_000;
+
+  function awaitingCall(agentId: string, messageId = `thread-${agentId}`, secondsLeft = 23) {
     return {
       messageId,
       agentId,
       round: 3,
       state: "awaiting_confirmation" as const,
       startedAt: 1,
-      awaitingConfirmation: { threadId: messageId, since: 1 },
+      awaitingConfirmation: {
+        threadId: messageId,
+        since: 1,
+        // A few ms under the mark so render latency never rounds it down.
+        expiresAt: SERVER_NOW + secondsLeft * 1_000 - 0.5,
+      },
     };
   }
+
+  /** The countdown element's opening tag and visible text (separator excluded), if rendered. */
+  function countdown(html: string) {
+    const [, tag, text] =
+      /(<span[^>]*data-testid="collaboration-confirmation-countdown"[^>]*>)<span aria-hidden="true">· <\/span>([^<]*)<\/span>/u.exec(
+        html,
+      ) ?? [];
+    return tag === undefined ? undefined : { tag, text };
+  }
+
+  /** The whole `<span>` element starting at `opening` (nested spans balanced). */
+  function elementAt(html: string, opening: string) {
+    const start = html.indexOf(opening);
+    if (start < 0) return undefined;
+    let depth = 0;
+    for (const tag of html.slice(start).matchAll(/<(\/?)span\b[^>]*>/gu)) {
+      depth += tag[1] ? -1 : 1;
+      if (depth === 0) return html.slice(start, start + tag.index + tag[0].length);
+    }
+    return undefined;
+  }
+
+  it("computes the seconds a confirmation has left", () => {
+    expect(confirmationSecondsLeft(undefined, 1_000)).toBeNull();
+    // Rounded up: a partial second still shows, 0 means it has expired.
+    expect(confirmationSecondsLeft(31_000, 1_000)).toBe(30);
+    expect(confirmationSecondsLeft(24_000, 1_001)).toBe(23);
+    expect(confirmationSecondsLeft(2_000, 1_000)).toBe(1);
+    expect(confirmationSecondsLeft(1_001, 1_000)).toBe(1);
+    expect(confirmationSecondsLeft(1_000, 1_000)).toBeNull();
+    expect(confirmationSecondsLeft(1_000, 5_000)).toBeNull();
+  });
+
+  it("shows the seconds left in a silent element outside the live region", () => {
+    const html = render(status({ calls: [awaitingCall("agent-codex")] }));
+
+    expect(html).toContain("Waiting for your confirmation: Codex");
+    const timer = countdown(html);
+    expect(timer?.text).toBe("23s left");
+    expect(timer?.tag).toContain('role="timer"');
+    expect(timer?.tag).toContain('aria-live="off"');
+    // The polite status region closes before the countdown starts, so the
+    // ticking number is never announced; only the waiting text is.
+    const statusRegion = elementAt(html, '<span role="status"');
+    expect(statusRegion).toContain("Waiting for your confirmation: Codex");
+    expect(statusRegion).not.toContain("collaboration-confirmation-countdown");
+    expect(statusRegion).not.toContain("left");
+    // Same name and fixed-height row as before.
+    expect(html).toContain('aria-label="Agent collaboration in progress"');
+    expect(html).toContain("h-8");
+  });
+
+  it("uses the singular for one second and the soonest of several waits", () => {
+    const html = render(
+      status({
+        calls: [awaitingCall("agent-claude", "t1", 20), awaitingCall("agent-codex", "t2", 1)],
+      }),
+    );
+
+    expect(countdown(html)?.text).toBe("1s left");
+    expect(html).not.toContain("1 seconds");
+  });
+
+  it("drops the countdown once the confirmation has expired", () => {
+    const html = render(status({ calls: [awaitingCall("agent-codex", "t1", 0)] }));
+
+    // The server removes the call at that moment; until the push lands the
+    // strip keeps the waiting text but no stale number.
+    expect(html).toContain("Waiting for your confirmation: Codex");
+    expect(countdown(html)).toBeUndefined();
+  });
+
+  it("has Chinese countdown copy", async () => {
+    await i18n.changeLanguage("zh-CN");
+    const html = render(status({ calls: [awaitingCall("agent-codex", "t1", 1)] }));
+    await i18n.changeLanguage("en");
+
+    expect(html).toContain("等待你确认：Codex");
+    expect(countdown(html)?.text).toBe("剩余 1 秒");
+  });
 
   it("says which agent is waiting for the user's confirmation", () => {
     const html = render(
@@ -174,6 +263,8 @@ describe("CollaborationStatusStrip", () => {
 
     expect(running).not.toContain("Waiting for your confirmation");
     expect(running).not.toContain("collaboration-awaiting-confirmation");
+    expect(running).not.toContain("collaboration-confirmation-countdown");
+    expect(stopping).not.toContain("collaboration-confirmation-countdown");
     expect(stopping).not.toContain("Waiting for your confirmation");
     expect(stopping).toContain("Stopping: cancelled");
   });

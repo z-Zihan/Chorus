@@ -13,6 +13,18 @@ export function formatCollaborationElapsed(ms: number): string {
     : `${minutes}:${seconds}`;
 }
 
+/**
+ * Whole seconds until a pending confirmation expires, rounded up so the count
+ * reaches 0 exactly at `expiresAt`; `null` once it has expired (or nothing is
+ * pending). `now` is injected so callers pick the clock (the strip uses the
+ * snapshot's server time plus the local ticks since it arrived).
+ */
+export function confirmationSecondsLeft(expiresAt: number | undefined, now: number): number | null {
+  if (expiresAt === undefined) return null;
+  const remainingMs = expiresAt - now;
+  return remainingMs > 0 ? Math.ceil(remainingMs / 1_000) : null;
+}
+
 interface CollaborationStatusStripProps {
   status: CollaborationStatus | null;
   /** Local time the snapshot arrived; elapsed time ticks from here without requests. */
@@ -53,7 +65,7 @@ export function CollaborationStopButton({ stopping, label, onStop }: Collaborati
 /**
  * Compact progress of the open conversation's in-flight agent collaboration:
  * participants, round N/M, elapsed time, a forward waiting for the user's
- * confirmation and the stopping state. Rendered as an
+ * confirmation (and the seconds it has left) and the stopping state. Rendered as an
  * overlay at the top of the message area so showing/hiding it or the ticking
  * clock never reflows the message list. Hidden while inactive.
  */
@@ -80,19 +92,32 @@ export function CollaborationStatusStrip({
   const names = run.participants
     .map((agentId) => agents.find((agent) => agent.id === agentId)?.name ?? agentId)
     .join(", ");
-  const elapsed = formatCollaborationElapsed(run.time.elapsedMs + Math.max(0, now - receivedAt));
+  const localElapsedMs = Math.max(0, now - receivedAt);
+  const elapsed = formatCollaborationElapsed(run.time.elapsedMs + localElapsedMs);
   const stopping = run.state === "stopping";
   // Calls the A2A permission gate holds until the user confirms them. A
   // stopping run is cancelling those waits, so it says "stopping" instead.
-  const awaitingNames = stopping
-    ? ""
-    : [
-        ...new Set(
-          run.calls
-            .filter((call) => call.state === "awaiting_confirmation")
-            .map((call) => agents.find((agent) => agent.id === call.agentId)?.name ?? call.agentId),
-        ),
-      ].join(", ");
+  const awaitingCalls = stopping
+    ? []
+    : run.calls.filter((call) => call.state === "awaiting_confirmation");
+  const awaitingNames = [
+    ...new Set(
+      awaitingCalls.map(
+        (call) => agents.find((agent) => agent.id === call.agentId)?.name ?? call.agentId,
+      ),
+    ),
+  ].join(", ");
+  // Ticks with the elapsed clock above (no extra timer). Measured on the
+  // server's clock, which `expiresAt` uses, so local clock skew doesn't count.
+  // The soonest wait decides; past it the server drops the call, so the
+  // remaining time simply disappears until that push lands.
+  const expiries = awaitingCalls.flatMap((call) =>
+    call.awaitingConfirmation ? [call.awaitingConfirmation.expiresAt] : [],
+  );
+  const secondsLeft = confirmationSecondsLeft(
+    expiries.length > 0 ? Math.min(...expiries) : undefined,
+    run.time.startedAt + run.time.elapsedMs + localElapsedMs,
+  );
 
   return (
     <div className="pointer-events-none absolute inset-x-0 top-2 z-10 flex justify-center px-4">
@@ -138,6 +163,18 @@ export function CollaborationStatusStrip({
             </span>
           )}
         </span>
+        {/* Outside the live region and explicitly silent: it changes every second. */}
+        {secondsLeft !== null && (
+          <span
+            role="timer"
+            aria-live="off"
+            data-testid="collaboration-confirmation-countdown"
+            className="-ml-1 shrink-0 whitespace-nowrap tabular-nums font-medium text-[var(--text-primary)]"
+          >
+            <span aria-hidden="true">· </span>
+            {t("collaborationStatus.confirmationSecondsLeft", { count: secondsLeft })}
+          </span>
+        )}
         <span
           role="timer"
           aria-label={t("collaborationStatus.elapsed", { time: elapsed })}
