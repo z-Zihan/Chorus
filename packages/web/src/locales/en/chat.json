@@ -73,6 +73,8 @@
     "participants": "Participants: {{names}}",
     "round": "Round {{used}}/{{max}}",
     "awaitingConfirmation": "Waiting for your confirmation: {{names}}",
+    "confirmationSecondsLeft_one": "{{count}}s left",
+    "confirmationSecondsLeft_other": "{{count}}s left",
     "elapsed": "Elapsed time {{time}}",
     "stop": "Stop collaboration",
     "stopPending": "Stopping…",

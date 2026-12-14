@@ -87,7 +87,8 @@ interface CollaborationRun extends CollaborationRunState {
  * they never influence the decision.
  */
 interface ConfirmationObserver {
-  onWait(threadId: string, since: number): void;
+  /** `expiresAt`: when the pending confirmation times out (the event's `expiresAt`). */
+  onWait(threadId: string, since: number, expiresAt: number): void;
   onSettle(result: A2AAuthorizationResult): void;
 }
 
@@ -667,12 +668,13 @@ export class AgentRuntime {
     let pendingCall: CollaborationCallRecord | undefined;
     const unobserve = collaborationRun
       ? this.observeConfirmation(threadId, {
-          onWait: (waitThreadId, since) => {
+          onWait: (waitThreadId, since, expiresAt) => {
             pendingCall = this.recordCollaborationCallAwaiting(
               collaborationRun,
               toAgentId,
               waitThreadId,
               since,
+              expiresAt,
             );
           },
           onSettle: (result) => {
@@ -1075,6 +1077,7 @@ export class AgentRuntime {
     agentId: string,
     threadId: string,
     since: number,
+    expiresAt: number,
   ): CollaborationCallRecord {
     const call: CollaborationCallRecord = {
       messageId: threadId,
@@ -1083,7 +1086,7 @@ export class AgentRuntime {
       round: run.roundsUsed + 1,
       state: "awaiting_confirmation",
       startedAt: since,
-      awaitingConfirmation: { threadId, since },
+      awaitingConfirmation: { threadId, since, expiresAt },
     };
     run.calls.push(call);
     run.lastActivityAt = since;
@@ -1121,10 +1124,10 @@ export class AgentRuntime {
     call: CollaborationCallRecord,
   ): ConfirmationObserver {
     return {
-      onWait: (threadId, since) => {
+      onWait: (threadId, since, expiresAt) => {
         if (call.state !== "running") return;
         call.state = "awaiting_confirmation";
-        call.awaitingConfirmation = { threadId, since };
+        call.awaitingConfirmation = { threadId, since, expiresAt };
         run.lastActivityAt = since;
         this.scheduleCollaborationUpdate(run.conversationId);
       },
@@ -1498,7 +1501,8 @@ export class AgentRuntime {
       return { approved: false, error: "A2A 调用未获批准", reason: "cancelled" };
     }
 
-    const expiresAt = Date.now() + 30_000;
+    const since = Date.now();
+    const expiresAt = since + 30_000;
     // Observation only: the decision below is returned untouched.
     const observer = this.confirmationObservers.get(request.threadId);
     const decision = new Promise<A2AAuthorizationResult>((resolve) => {
@@ -1526,7 +1530,7 @@ export class AgentRuntime {
         request.signal.addEventListener("abort", abort, { once: true });
       }
       // Marked before the event goes out, so a snapshot read on it shows the wait.
-      observer?.onWait(request.threadId, Date.now());
+      observer?.onWait(request.threadId, since, expiresAt);
       this.events.publish(request.conversationId, {
         type: "a2a_confirmation_required",
         threadId: request.threadId,

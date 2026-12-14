@@ -176,7 +176,7 @@ describe("buildCollaborationStatus", () => {
       round: 1,
       state: "awaiting_confirmation" as const,
       startedAt: T0 + 500,
-      awaitingConfirmation: { threadId: "thread-1", since: T0 + 500 },
+      awaitingConfirmation: { threadId: "thread-1", since: T0 + 500, expiresAt: T0 + 30_500 },
     };
     const state = run({ roundsUsed: 0, calls: [awaiting] });
     const snapshot = buildCollaborationRunSnapshot(state, T0 + 1_000);

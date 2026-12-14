@@ -26,9 +26,10 @@ export interface CollaborationCallRecord {
   /**
    * Present only while `state` is `awaiting_confirmation`: the pending
    * confirmation's thread id (the `a2a_confirmation_required` event and
-   * `confirmA2A` key) and when the wait began.
+   * `confirmA2A` key), when the wait began and when it expires (the same
+   * `expiresAt` as that event; the gate rejects the forward at that time).
    */
-  awaitingConfirmation?: { threadId: string; since: number };
+  awaitingConfirmation?: { threadId: string; since: number; expiresAt: number };
 }
 
 export interface CollaborationRunSnapshot {
