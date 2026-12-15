@@ -1,0 +1,494 @@
+import type { AppConfig, HubEnvelope, HubPayload, StreamChunk } from "@chorus/shared";
+import { afterEach, beforeEach, describe, expect, it, type MockInstance, vi } from "vitest";
+import type { AgentRegistry as AgentRegistryType } from "../agent/registry.js";
+import { AgentRegistry } from "../agent/registry.js";
+import { AgentRuntime } from "../agent/runtime.js";
+import { createDatabase, type DatabaseContext } from "../db/index.js";
+import { Repository } from "../db/repository.js";
+import { EventHub } from "../ws/events.js";
+import type { ConnectionManager } from "./connection-manager.js";
+import { encryptPayload, generateHubKeypair, signEnvelope } from "./crypto.js";
+import type { DirectoryService } from "./directory.js";
+import type { HubIdentity } from "./identity.js";
+import { HubMessageRouter } from "./message-router.js";
+import type { RelayClient } from "./relay-client.js";
+import { TrustStore } from "./trust-store.js";
+
+/**
+ * The receiving side of remote A2A cancellation, end to end across two real
+ * HubMessageRouter instances joined by an in-memory transport:
+ *
+ *   Hub A (caller) ── a2a_call / a2a_cancel ──▶ Hub B (callee, real AgentRuntime)
+ *
+ * Hub A only routes (its runtime is never reached: responses settle its
+ * pending call inside the router). Hub B runs the real AgentRuntime → A2ABus →
+ * adapter chain, so an a2a_cancel has to travel through the real receive code
+ * to reach the adapter's AbortSignal.
+ */
+
+const config: AppConfig = {
+  port: 0,
+  dbPath: ":memory:",
+  cors: { origin: [] },
+  auth: { enabled: false, tokens: {} },
+  history: { maxMessages: 20, maxTokens: 8_000 },
+  agents: [{ id: "callee", name: "Callee", type: "mock", config: { delayMs: 0 } }],
+};
+
+type Keypair = Awaited<ReturnType<typeof generateHubKeypair>>;
+
+interface Deferred {
+  promise: Promise<void>;
+  resolve: () => void;
+}
+
+function deferred(): Deferred {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+function identityOf(keys: Keypair): HubIdentity {
+  return {
+    hubId: keys.publicKey,
+    getPublicKey: () => keys.publicKey,
+    getSecretKey: async () => keys.secretKey,
+  } as HubIdentity;
+}
+
+function relayStub() {
+  let offlineListener: ((envelopes: HubEnvelope[]) => void) | undefined;
+  const relayClient = {
+    onMessage: vi.fn(() => () => undefined),
+    onOfflineMessages: vi.fn((listener: (envelopes: HubEnvelope[]) => void) => {
+      offlineListener = listener;
+      return () => undefined;
+    }),
+    onPresence: vi.fn(() => () => undefined),
+    sendTransportReceipt: vi.fn(),
+  } as unknown as RelayClient;
+  return {
+    relayClient,
+    deliverOffline: (envelopes: HubEnvelope[]) => offlineListener?.(envelopes),
+  };
+}
+
+/** Seal a payload from `from` to `to` the way a peer Hub would put it on the wire. */
+async function seal(from: Keypair, to: Keypair, payload: HubPayload): Promise<HubEnvelope> {
+  const encrypted = await encryptPayload(payload, to.publicKey, from.secretKey);
+  const unsigned: Omit<HubEnvelope, "signature"> = {
+    id: crypto.randomUUID(),
+    from: from.publicKey,
+    to: to.publicKey,
+    type: "direct",
+    timestamp: Date.now(),
+    nonce: encrypted.nonce,
+    ciphertext: encrypted.ciphertext,
+  };
+  return { ...unsigned, signature: await signEnvelope(unsigned, from.secretKey) };
+}
+
+describe("HubMessageRouter receiving a2a_cancel", () => {
+  let database: DatabaseContext;
+  let repository: Repository;
+  let registry: AgentRegistry;
+  let runtime: AgentRuntime;
+  let roomId: string;
+  let hubA: Keypair;
+  let hubB: Keypair;
+  let hubC: Keypair;
+  let routerA: HubMessageRouter;
+  let routerB: HubMessageRouter;
+  let relayB: ReturnType<typeof relayStub>;
+  /** Envelopes for Hub B are held here instead of delivered while B is "offline". */
+  let heldForB: HubEnvelope[] | undefined;
+  /** Errors thrown out of either router's onEnvelope (the relay would log and drop them). */
+  let routingErrors: unknown[];
+  let outboundA: MockInstance<HubMessageRouter["handleOutbound"]>;
+  let outboundB: MockInstance<HubMessageRouter["handleOutbound"]>;
+  /** Every abort signal the callee adapter was handed, in call order. */
+  let adapterSignals: AbortSignal[];
+  /** Resolved once the callee adapter has produced its first chunk. */
+  let adapterStarted: Deferred;
+  /** Chunks the callee adapter yields after it observed its signal abort. */
+  let lateYields: number;
+
+  beforeEach(async () => {
+    [hubA, hubB, hubC] = await Promise.all([
+      generateHubKeypair(),
+      generateHubKeypair(),
+      generateHubKeypair(),
+    ]);
+    routingErrors = [];
+    heldForB = undefined;
+    adapterSignals = [];
+    adapterStarted = deferred();
+    lateYields = 0;
+
+    database = createDatabase(":memory:");
+    repository = new Repository(database);
+    await repository.getOrCreateLocalUser("Hub B User");
+    registry = new AgentRegistry(repository);
+    await registry.initialize(config.agents);
+    runtime = new AgentRuntime(repository, registry, new EventHub(), config);
+    // The inbound call's protocol conversation id is the Room's relay id; using a
+    // real local conversation id for it lets the receiving permission gate apply.
+    roomId = repository.createConversation("Cross-Hub room", "group", ["callee"]).id;
+
+    const callee = registry.getAdapter("callee");
+    if (!callee) throw new Error("Missing callee adapter");
+    // A long-running callee: one chunk, then it waits until its signal aborts
+    // and tries to keep talking afterwards.
+    vi.spyOn(callee, "handleA2ACall").mockImplementation(async function* (
+      _from: string,
+      _message: string,
+      context: { signal?: AbortSignal },
+    ): AsyncGenerator<StreamChunk> {
+      const signal = context.signal;
+      if (!signal) throw new Error("A2A call reached the adapter without a signal");
+      adapterSignals.push(signal);
+      yield { type: "text", content: "partial " };
+      adapterStarted.resolve();
+      if (!signal.aborted) {
+        await new Promise<void>((resolve) =>
+          signal.addEventListener("abort", () => resolve(), { once: true }),
+        );
+      }
+      lateYields += 1;
+      yield { type: "text", content: "late output after cancel" };
+      yield { type: "done", content: "" };
+    });
+
+    const routers = new Map<string, HubMessageRouter>();
+    const relayA = relayStub();
+    relayB = relayStub();
+    const transportFor = (): ConnectionManager =>
+      ({
+        getActivePath: vi.fn(() => "p2p"),
+        sendEnvelope: vi.fn(async (toHubId: string, envelope: HubEnvelope) => {
+          if (toHubId === hubB.publicKey && heldForB) {
+            heldForB.push(envelope);
+            return true;
+          }
+          const target = routers.get(toHubId);
+          if (!target) return false;
+          const relay = toHubId === hubB.publicKey ? relayB.relayClient : relayA.relayClient;
+          void target.onEnvelope(envelope, relay).catch((error: unknown) => {
+            routingErrors.push(error);
+          });
+          return true;
+        }),
+      }) as unknown as ConnectionManager;
+    const routerRegistry = (peers: Keypair[]): AgentRegistryType =>
+      ({
+        getHubPublicKey: vi.fn((hubId: string) =>
+          peers.some((peer) => peer.publicKey === hubId) ? hubId : undefined,
+        ),
+        setHubPublicKey: vi.fn(),
+        isHubInRoom: vi.fn(() => true),
+      }) as unknown as AgentRegistryType;
+    const routerRepository = {
+      getAgentRow: vi.fn((agentId: string) =>
+        agentId === "callee" ? { id: "callee", ownerType: "local", disabled: false } : undefined,
+      ),
+      getConversationMembers: vi.fn(() => [{ id: "callee", visibility: "public" }]),
+      listConversations: vi.fn(() => [{ id: roomId, type: "cross_hub", relayRoomId: roomId }]),
+      getConversation: vi.fn(() => undefined),
+      listRoomIds: vi.fn(() => []),
+    } as unknown as Repository;
+
+    const trustA = new TrustStore();
+    trustA.completePairing(hubB.publicKey, {
+      userId: "user-b",
+      userName: "User B",
+      userPublicKey: hubB.publicKey,
+    });
+    const trustB = new TrustStore();
+    trustB.completePairing(hubA.publicKey, {
+      userId: "user-a",
+      userName: "User A",
+      userPublicKey: hubA.publicKey,
+    });
+    // Hub C is a second, equally trusted peer of Hub B — but not the caller.
+    trustB.completePairing(hubC.publicKey, {
+      userId: "user-c",
+      userName: "User C",
+      userPublicKey: hubC.publicKey,
+    });
+
+    routerA = new HubMessageRouter(
+      identityOf(hubA),
+      routerRegistry([hubB]),
+      {} as AgentRuntime,
+      relayA.relayClient,
+      transportFor(),
+      { id: "user-a", name: "User A" },
+      {} as DirectoryService,
+      trustA,
+      routerRepository,
+    );
+    routerB = new HubMessageRouter(
+      identityOf(hubB),
+      routerRegistry([hubA, hubC]),
+      runtime,
+      relayB.relayClient,
+      transportFor(),
+      { id: "user-b", name: "User B" },
+      {} as DirectoryService,
+      trustB,
+      routerRepository,
+    );
+    routers.set(hubA.publicKey, routerA);
+    routers.set(hubB.publicKey, routerB);
+    outboundA = vi.spyOn(routerA, "handleOutbound");
+    outboundB = vi.spyOn(routerB, "handleOutbound");
+  });
+
+  afterEach(() => {
+    routerA.destroy();
+    routerB.destroy();
+    database.sqlite.close();
+    vi.restoreAllMocks();
+  });
+
+  /** Start a call from Hub A to Hub B's callee; returns the settled result and its call id. */
+  async function startCall(signal?: AbortSignal) {
+    const result = routerA
+      .callRemoteAgent(hubB.publicKey, "user", "callee", "Please review", {
+        conversationId: roomId,
+        history: [],
+        a2aThreadId: `thread-${crypto.randomUUID()}`,
+        signal,
+      })
+      .then(
+        (value) => ({ ok: true as const, value }),
+        (error: unknown) => ({ ok: false as const, error }),
+      );
+    await vi.waitFor(() =>
+      expect(outboundA.mock.calls.some(([, m]) => isPayload(m, "a2a_call"))).toBe(true),
+    );
+    const call = outboundA.mock.calls.find(([, m]) => isPayload(m, "a2a_call"))?.[1];
+    if (!isPayload(call, "a2a_call")) throw new Error("No a2a_call sent");
+    return { result, callId: call.messageId };
+  }
+
+  /** Payloads Hub B sent back to Hub A for one call (acks and the response). */
+  function repliesFromB(callId: string) {
+    return outboundB.mock.calls
+      .map(([toHubId, message]) => ({ toHubId, message }))
+      .filter(
+        ({ message }) =>
+          typeof message !== "string" &&
+          (message.metadata?.correlationId === callId || message.metadata?.messageId === callId),
+      )
+      .map(({ toHubId, message }) => ({
+        toHubId,
+        ...(message as Exclude<typeof message, string>),
+      }));
+  }
+
+  function responsesFromB(callId: string) {
+    return repliesFromB(callId).filter((reply) => reply.messageType === "a2a_response");
+  }
+
+  function executionAcksFromB(callId: string) {
+    return repliesFromB(callId)
+      .filter((reply) => reply.messageType === "delivery_ack")
+      .map((reply) => reply.metadata?.status);
+  }
+
+  /** Send an a2a_cancel to Hub B as `from` would, with explicit content/metadata. */
+  async function sendCancel(
+    from: Keypair,
+    fromUserId: string,
+    content: string | undefined,
+    metadata: Record<string, unknown> | undefined,
+  ) {
+    const envelope = await seal(from, hubB, {
+      protocolVersion: 2,
+      messageType: "a2a_cancel",
+      conversationId: roomId,
+      messageId: crypto.randomUUID(),
+      content,
+      metadata,
+      fromUserId,
+      fromUserName: fromUserId,
+    });
+    await routerB.onEnvelope(envelope, relayB.relayClient);
+  }
+
+  it("aborts the running callee when the caller's a2a_cancel arrives, and reports the call cancelled", async () => {
+    const controller = new AbortController();
+    const { result, callId } = await startCall(controller.signal);
+    await adapterStarted.promise;
+    expect(adapterSignals).toHaveLength(1);
+    expect(adapterSignals[0]?.aborted).toBe(false);
+
+    // The real sender path: aborting the caller's signal makes Hub A send a2a_cancel.
+    controller.abort(new DOMException("Agent collaboration cancelled", "AbortError"));
+
+    await vi.waitFor(() => expect(adapterSignals[0]?.aborted).toBe(true));
+    await expect(result).resolves.toMatchObject({ ok: false, error: { name: "AbortError" } });
+    await vi.waitFor(() => expect(responsesFromB(callId)).toHaveLength(1));
+    // The cancel reaches B over the real receive path and is attributed to the caller.
+    expect(outboundA.mock.calls.filter(([, m]) => isPayload(m, "a2a_cancel"))).toHaveLength(1);
+    // Hub B reports the call as failed with the peer-cancel reason, not as a reply.
+    expect(responsesFromB(callId)[0]).toMatchObject({
+      toHubId: hubA.publicKey,
+      content: "Remote A2A call cancelled by peer",
+      metadata: { correlationId: callId, error: true },
+    });
+    expect(executionAcksFromB(callId)).toEqual(["accepted", "error"]);
+    // The adapter did try to keep talking after the abort, but none of that
+    // output leaks into what B sends back.
+    await vi.waitFor(() => expect(lateYields).toBe(1));
+    expect(
+      repliesFromB(callId).some((reply) => reply.content?.includes("late output after cancel")),
+    ).toBe(false);
+    // Nothing more trickles out once the call settled.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(responsesFromB(callId)).toHaveLength(1);
+    expect(routingErrors).toEqual([]);
+  });
+
+  it("resolves a confirm-mode wait as cancelled when the caller's a2a_cancel arrives before execution", async () => {
+    runtime.setA2APermission(roomId, "confirm");
+    const controller = new AbortController();
+    const { result, callId } = await startCall(controller.signal);
+    // B is waiting for its user to confirm: the call is in flight but the
+    // callee adapter has not started.
+    await vi.waitFor(() => expect(executionAcksFromB(callId)).toEqual(["accepted"]));
+    expect(adapterSignals).toHaveLength(0);
+
+    controller.abort(new DOMException("Agent collaboration cancelled", "AbortError"));
+
+    await expect(result).resolves.toMatchObject({ ok: false });
+    await vi.waitFor(() => expect(responsesFromB(callId)).toHaveLength(1));
+    // The callee never runs, and the pending confirmation is withdrawn.
+    expect(adapterSignals).toHaveLength(0);
+    expect(runtime.confirmA2A(callThreadId(callId), true)).toBe(false);
+    // Existing behaviour: the gate's refusal travels as an in-band error chunk,
+    // so B answers with the refusal text and error=false ("done").
+    expect(responsesFromB(callId)[0]).toMatchObject({
+      content: "A2A 调用未获批准",
+      metadata: { correlationId: callId, error: false },
+    });
+    expect(executionAcksFromB(callId)).toEqual(["accepted", "done"]);
+    expect(routingErrors).toEqual([]);
+
+    function callThreadId(id: string): string {
+      const call = outboundA.mock.calls.find(
+        ([, m]) => isPayload(m, "a2a_call") && m.messageId === id,
+      )?.[1];
+      if (!isPayload(call, "a2a_call")) throw new Error("No a2a_call");
+      return String(call.metadata?.a2aThreadId ?? "");
+    }
+  });
+
+  it("ignores an a2a_cancel for a call that already completed", async () => {
+    const callee = registry.getAdapter("callee");
+    if (!callee?.handleA2ACall) throw new Error("Missing callee adapter");
+    vi.mocked(callee.handleA2ACall).mockImplementation(async function* () {
+      yield { type: "text", content: "finished answer" };
+      yield { type: "done", content: "" };
+    });
+    const controller = new AbortController();
+    const { result, callId } = await startCall(controller.signal);
+    await expect(result).resolves.toEqual({ ok: true, value: "finished answer" });
+    await vi.waitFor(() => expect(executionAcksFromB(callId)).toEqual(["accepted", "done"]));
+    const before = repliesFromB(callId);
+
+    // The caller's signal still aborts later (e.g. the run stops); the router
+    // sends a2a_cancel for the long-finished call.
+    controller.abort(new DOMException("Agent collaboration cancelled", "AbortError"));
+    await vi.waitFor(() =>
+      expect(outboundA.mock.calls.filter(([, m]) => isPayload(m, "a2a_cancel"))).toHaveLength(1),
+    );
+    // Also a direct, explicit cancel for the finished call id.
+    await expect(
+      sendCancel(hubA, "user-a", callId, { correlationId: callId }),
+    ).resolves.toBeUndefined();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    // Nothing was re-sent or rewritten, and the caller keeps its answer.
+    expect(repliesFromB(callId)).toEqual(before);
+    expect(responsesFromB(callId)[0]).toMatchObject({
+      content: "finished answer",
+      metadata: { error: false },
+    });
+    await expect(result).resolves.toEqual({ ok: true, value: "finished answer" });
+    expect(routingErrors).toEqual([]);
+  });
+
+  it("ignores an a2a_cancel for an unknown call without throwing", async () => {
+    await expect(
+      sendCancel(hubA, "user-a", "no-such-call", { correlationId: "no-such-call" }),
+    ).resolves.toBeUndefined();
+    await expect(sendCancel(hubA, "user-a", undefined, undefined)).resolves.toBeUndefined();
+    await expect(sendCancel(hubA, "user-a", "", {})).resolves.toBeUndefined();
+    expect(outboundB).not.toHaveBeenCalled();
+    expect(routingErrors).toEqual([]);
+  });
+
+  it("falls back to the content when correlationId is missing", async () => {
+    const { result, callId } = await startCall();
+    await adapterStarted.promise;
+
+    await sendCancel(hubA, "user-a", callId, {});
+
+    await vi.waitFor(() => expect(adapterSignals[0]?.aborted).toBe(true));
+    await expect(result).resolves.toMatchObject({
+      ok: false,
+      error: { message: "Remote A2A call cancelled by peer" },
+    });
+    expect(routingErrors).toEqual([]);
+  });
+
+  it("lets a non-matching correlationId win over the content and leaves the call running", async () => {
+    const { result, callId } = await startCall();
+    await adapterStarted.promise;
+
+    // correlationId takes precedence over content, so a wrong correlationId
+    // does not cancel even when content names the running call.
+    await expect(
+      sendCancel(hubA, "user-a", callId, { correlationId: "some-other-call" }),
+    ).resolves.toBeUndefined();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(adapterSignals[0]?.aborted).toBe(false);
+    expect(responsesFromB(callId)).toHaveLength(0);
+
+    // A proper cancel afterwards still works.
+    await sendCancel(hubA, "user-a", callId, { correlationId: callId });
+    await expect(result).resolves.toMatchObject({ ok: false });
+    expect(routingErrors).toEqual([]);
+  });
+
+  it("documents the current gap: a different trusted Hub can cancel another Hub's call", async () => {
+    const { result, callId } = await startCall();
+    await adapterStarted.promise;
+
+    // Hub C is trusted by B but did not make this call. The receive path does
+    // not check the cancel's sender against the call's caller.
+    await sendCancel(hubC, "user-c", callId, { correlationId: callId });
+
+    await vi.waitFor(() => expect(adapterSignals[0]?.aborted).toBe(true));
+    await expect(result).resolves.toMatchObject({
+      ok: false,
+      error: { message: "Remote A2A call cancelled by peer" },
+    });
+    expect(routingErrors).toEqual([]);
+  });
+});
+
+function isPayload(
+  message: unknown,
+  messageType: HubPayload["messageType"],
+): message is Exclude<Parameters<HubMessageRouter["handleOutbound"]>[1], string> {
+  return (
+    typeof message === "object" &&
+    message !== null &&
+    (message as { messageType?: unknown }).messageType === messageType
+  );
+}
