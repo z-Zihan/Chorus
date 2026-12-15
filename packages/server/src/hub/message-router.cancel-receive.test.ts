@@ -480,6 +480,32 @@ describe("HubMessageRouter receiving a2a_cancel", () => {
     });
     expect(routingErrors).toEqual([]);
   });
+
+  it("aborts a call whose a2a_cancel arrives in the same Relay offline batch", async () => {
+    // Hub B is offline: the Relay stores the call and the later cancel, then
+    // replays both together when B reconnects.
+    heldForB = [];
+    const controller = new AbortController();
+    const { result, callId } = await startCall(controller.signal);
+    controller.abort(new DOMException("Agent collaboration cancelled", "AbortError"));
+    await expect(result).resolves.toMatchObject({ ok: false });
+    await vi.waitFor(() => expect(heldForB).toHaveLength(2));
+    const batch = heldForB;
+    heldForB = undefined;
+
+    relayB.deliverOffline(batch);
+
+    // The cancel must reach the call even though both came in one batch.
+    await adapterStarted.promise;
+    await vi.waitFor(() => expect(adapterSignals[0]?.aborted).toBe(true), { timeout: 1_000 });
+    await vi.waitFor(() =>
+      expect(responsesFromB(callId)[0]).toMatchObject({
+        content: "Remote A2A call cancelled by peer",
+        metadata: { error: true },
+      }),
+    );
+    expect(routingErrors).toEqual([]);
+  });
 });
 
 function isPayload(
