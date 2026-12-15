@@ -346,7 +346,18 @@ export class HubMessageRouter {
 
     if (payload.messageType === "a2a_call") {
       await this.sendDeliveryAck(envelope.from, payload, envelope.id, "accepted");
-      await this.handleInboundA2A(envelope.from, envelope.id, payload, relayClient);
+      // Run the call without holding up this dispatch. The Relay replays an
+      // offline backlog one envelope at a time, so awaiting the execution here
+      // kept a later a2a_cancel for this very call queued behind it until the
+      // call had already run to completion.
+      void this.handleInboundA2A(envelope.from, envelope.id, payload, relayClient).catch(
+        (error: unknown) => {
+          logger.warn(
+            { err: error, fromHubId: envelope.from },
+            "Unable to handle inbound A2A call",
+          );
+        },
+      );
     } else if (payload.messageType === "chat") {
       await this.sendDeliveryAck(envelope.from, payload, envelope.id, "accepted");
       await this.handleInboundChat(envelope.from, envelope.id, payload, relayClient);
