@@ -400,13 +400,13 @@ describe("HubMessageRouter receiving a2a_cancel", () => {
     await vi.waitFor(() => expect(executionAcksFromB(callId)).toEqual(["accepted", "done"]));
     const before = repliesFromB(callId);
 
-    // The caller's signal still aborts later (e.g. the run stops); the router
-    // sends a2a_cancel for the long-finished call.
+    // The caller's signal still aborts later (e.g. the run stops). The router
+    // no longer cancels a call that has already finished...
     controller.abort(new DOMException("Agent collaboration cancelled", "AbortError"));
-    await vi.waitFor(() =>
-      expect(outboundA.mock.calls.filter(([, m]) => isPayload(m, "a2a_cancel"))).toHaveLength(1),
-    );
-    // Also a direct, explicit cancel for the finished call id.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(outboundA.mock.calls.filter(([, m]) => isPayload(m, "a2a_cancel"))).toHaveLength(0);
+    // ...but an older peer still might, so a direct, explicit cancel for the
+    // finished call id must be ignored on the receiving side.
     await expect(
       sendCancel(hubA, "user-a", callId, { correlationId: callId }),
     ).resolves.toBeUndefined();

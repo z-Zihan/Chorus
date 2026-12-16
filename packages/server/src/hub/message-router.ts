@@ -473,24 +473,21 @@ export class HubMessageRouter {
     // When the initiator aborts (user cancel / upstream timeout), tell the
     // remote Hub to stop executing too — otherwise its agent runs to natural
     // completion for nothing. Best-effort: an old peer ignores the frame.
-    context.signal?.addEventListener(
-      "abort",
-      () => {
-        void this.handleOutbound(
-          toHubId,
-          {
-            messageType: "a2a_cancel",
-            messageId: randomUUID(),
-            content: messageId,
-            metadata: { correlationId: messageId },
-          },
-          context.conversationId,
-        ).catch((error: unknown) => {
-          logger.warn({ err: error, toHubId }, "Unable to send a2a_cancel");
-        });
-      },
-      { once: true },
-    );
+    const cancelRemote = () => {
+      void this.handleOutbound(
+        toHubId,
+        {
+          messageType: "a2a_cancel",
+          messageId: randomUUID(),
+          content: messageId,
+          metadata: { correlationId: messageId },
+        },
+        context.conversationId,
+      ).catch((error: unknown) => {
+        logger.warn({ err: error, toHubId }, "Unable to send a2a_cancel");
+      });
+    };
+    context.signal?.addEventListener("abort", cancelRemote, { once: true });
     const payload: OutboundPayload = {
       messageType: "a2a_call",
       conversationId: context.conversationId,
@@ -507,11 +504,24 @@ export class HubMessageRouter {
       },
     };
     try {
-      await this.handleOutbound(toHubId, payload, context.conversationId);
-    } catch (error) {
-      this.settlePending(messageId, "", error instanceof Error ? error : new Error(String(error)));
+      try {
+        await this.handleOutbound(toHubId, payload, context.conversationId);
+      } catch (error) {
+        this.settlePending(
+          messageId,
+          "",
+          error instanceof Error ? error : new Error(String(error)),
+        );
+      }
+      return await response;
+    } finally {
+      // The signal usually outlives this call (a whole collaboration run), so
+      // the listener must go once the call has finished: otherwise a later
+      // abort cancels a call that is already done, and listeners pile up on
+      // the signal. This runs after the response settles — never inside the
+      // abort dispatch itself — so an abort mid-call still reaches cancelRemote.
+      context.signal?.removeEventListener("abort", cancelRemote);
     }
-    return response;
   }
 
   private async handleInboundA2A(
