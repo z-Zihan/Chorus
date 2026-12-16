@@ -369,13 +369,13 @@ describe("HubMessageRouter receiving a2a_cancel", () => {
     // The callee never runs, and the pending confirmation is withdrawn.
     expect(adapterSignals).toHaveLength(0);
     expect(runtime.confirmA2A(callThreadId(callId), true)).toBe(false);
-    // Existing behaviour: the gate's refusal travels as an in-band error chunk,
-    // so B answers with the refusal text and error=false ("done").
+    // B reports the withdrawn call as failed with the peer-cancel reason, the
+    // same as a cancel during execution, not as a refusal reply.
     expect(responsesFromB(callId)[0]).toMatchObject({
-      content: "A2A 调用未获批准",
-      metadata: { correlationId: callId, error: false },
+      content: "Remote A2A call cancelled by peer",
+      metadata: { correlationId: callId, error: true },
     });
-    expect(executionAcksFromB(callId)).toEqual(["accepted", "done"]);
+    expect(executionAcksFromB(callId)).toEqual(["accepted", "error"]);
     expect(routingErrors).toEqual([]);
 
     function callThreadId(id: string): string {

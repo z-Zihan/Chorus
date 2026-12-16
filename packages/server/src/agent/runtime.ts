@@ -269,6 +269,11 @@ export class AgentRuntime {
       })) {
         if (["text", "task_step", "error"].includes(chunk.type)) output += chunk.content;
       }
+      // A peer cancel that lands before execution (e.g. while this side waits
+      // for its user to confirm) ends the bus call with an in-band refusal
+      // chunk. Report it the same way as a cancel during execution — as a
+      // failed call — rather than as an ordinary reply.
+      if (controller.signal.aborted) throw controller.signal.reason;
       return output;
     } finally {
       if (callId) this.remoteA2ACalls.delete(callId);
