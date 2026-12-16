@@ -369,13 +369,13 @@ describe("HubMessageRouter receiving a2a_cancel", () => {
     // The callee never runs, and the pending confirmation is withdrawn.
     expect(adapterSignals).toHaveLength(0);
     expect(runtime.confirmA2A(callThreadId(callId), true)).toBe(false);
-    // Existing behaviour: the gate's refusal travels as an in-band error chunk,
-    // so B answers with the refusal text and error=false ("done").
+    // B reports the withdrawn call as failed with the peer-cancel reason, the
+    // same as a cancel during execution, not as a refusal reply.
     expect(responsesFromB(callId)[0]).toMatchObject({
-      content: "A2A 调用未获批准",
-      metadata: { correlationId: callId, error: false },
+      content: "Remote A2A call cancelled by peer",
+      metadata: { correlationId: callId, error: true },
     });
-    expect(executionAcksFromB(callId)).toEqual(["accepted", "done"]);
+    expect(executionAcksFromB(callId)).toEqual(["accepted", "error"]);
     expect(routingErrors).toEqual([]);
 
     function callThreadId(id: string): string {
@@ -400,13 +400,13 @@ describe("HubMessageRouter receiving a2a_cancel", () => {
     await vi.waitFor(() => expect(executionAcksFromB(callId)).toEqual(["accepted", "done"]));
     const before = repliesFromB(callId);
 
-    // The caller's signal still aborts later (e.g. the run stops); the router
-    // sends a2a_cancel for the long-finished call.
+    // The caller's signal still aborts later (e.g. the run stops). The router
+    // no longer cancels a call that has already finished...
     controller.abort(new DOMException("Agent collaboration cancelled", "AbortError"));
-    await vi.waitFor(() =>
-      expect(outboundA.mock.calls.filter(([, m]) => isPayload(m, "a2a_cancel"))).toHaveLength(1),
-    );
-    // Also a direct, explicit cancel for the finished call id.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(outboundA.mock.calls.filter(([, m]) => isPayload(m, "a2a_cancel"))).toHaveLength(0);
+    // ...but an older peer still might, so a direct, explicit cancel for the
+    // finished call id must be ignored on the receiving side.
     await expect(
       sendCancel(hubA, "user-a", callId, { correlationId: callId }),
     ).resolves.toBeUndefined();

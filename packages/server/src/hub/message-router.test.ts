@@ -1,3 +1,4 @@
+import { getEventListeners } from "node:events";
 import type { HubEnvelope, HubPayload } from "@chorus/shared";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentRegistry } from "../agent/registry.js";
@@ -306,6 +307,67 @@ describe("HubMessageRouter remote call cancellation", () => {
       content: callId,
       metadata: { correlationId: callId },
     });
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+    router.destroy();
+  });
+
+  function completeCall(router: HubMessageRouter, callId: string, content: string, error?: Error) {
+    // Same settle path an inbound a2a_response for this call takes.
+    (
+      router as unknown as {
+        settlePending(messageId: string, content: string, error?: Error): void;
+      }
+    ).settlePending(callId, content, error);
+  }
+
+  it("does not send a2a_cancel when the caller's signal aborts after the call has finished", async () => {
+    const { router, handleOutbound } = createRouter();
+    const controller = new AbortController();
+
+    const call = router.callRemoteAgent("remote-hub", "user", "reviewer", "Review", {
+      conversationId: "conversation-1",
+      history: [],
+      signal: controller.signal,
+    });
+    await vi.waitFor(() => expect(handleOutbound).toHaveBeenCalledTimes(1));
+    const callId = (handleOutbound.mock.calls[0]?.[1] as { messageId: string }).messageId;
+    completeCall(router, callId, "Reviewed");
+    await expect(call).resolves.toBe("Reviewed");
+
+    controller.abort(new DOMException("Agent collaboration cancelled", "AbortError"));
+
+    expect(handleOutbound).toHaveBeenCalledTimes(1);
+    expect(handleOutbound.mock.calls[0]?.[1]).toMatchObject({ messageType: "a2a_call" });
+    router.destroy();
+  });
+
+  it("leaves no abort listener behind on a long-lived signal across repeated calls", async () => {
+    const { router, handleOutbound } = createRouter();
+    const controller = new AbortController();
+    const baseline = getEventListeners(controller.signal, "abort").length;
+
+    for (let round = 1; round <= 3; round += 1) {
+      const call = router.callRemoteAgent("remote-hub", "user", "reviewer", `Review ${round}`, {
+        conversationId: "conversation-1",
+        history: [],
+        signal: controller.signal,
+      });
+      await vi.waitFor(() => expect(handleOutbound).toHaveBeenCalledTimes(round));
+      // While the call is in flight it does listen (response wait + cancel).
+      expect(getEventListeners(controller.signal, "abort").length).toBeGreaterThan(baseline);
+      const callId = (handleOutbound.mock.calls[round - 1]?.[1] as { messageId: string }).messageId;
+      // The middle call fails remotely: an error response must clean up too.
+      if (round === 2) {
+        completeCall(router, callId, "", new Error("Remote agent failed"));
+        await expect(call).rejects.toThrow("Remote agent failed");
+      } else {
+        completeCall(router, callId, `Reviewed ${round}`);
+        await expect(call).resolves.toBe(`Reviewed ${round}`);
+      }
+      expect(getEventListeners(controller.signal, "abort")).toHaveLength(baseline);
+    }
+    controller.abort();
+    expect(handleOutbound).toHaveBeenCalledTimes(3);
     router.destroy();
   });
 });
