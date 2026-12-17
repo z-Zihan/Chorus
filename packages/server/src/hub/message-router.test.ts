@@ -311,6 +311,52 @@ describe("HubMessageRouter remote call cancellation", () => {
     router.destroy();
   });
 
+  it("does not send the a2a_call at all when the caller's signal has already aborted", async () => {
+    const { router, handleOutbound } = createRouter();
+    const controller = new AbortController();
+    const reason = new DOMException("Agent collaboration cancelled", "AbortError");
+    controller.abort(reason);
+    const statuses: unknown[] = [];
+
+    const call = router.callRemoteAgent(
+      "remote-hub",
+      "user",
+      "reviewer",
+      "Review",
+      { conversationId: "conversation-1", history: [], signal: controller.signal },
+      (status) => statuses.push(status),
+    );
+
+    await expect(call).rejects.toBe(reason);
+    // Nothing reaches the remote Hub: no a2a_call to execute, so no a2a_cancel
+    // is needed either.
+    expect(handleOutbound).not.toHaveBeenCalled();
+    expect(router.pendingCount).toBe(0);
+    expect(statuses).toEqual([]);
+    expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+    router.destroy();
+  });
+
+  it("rejects an already-aborted call with an AbortError when the signal carries no Error reason", async () => {
+    const { router, handleOutbound } = createRouter();
+    const controller = new AbortController();
+    controller.abort("stopped");
+
+    const call = router.callRemoteAgent("remote-hub", "user", "reviewer", "Review", {
+      conversationId: "conversation-1",
+      history: [],
+      signal: controller.signal,
+    });
+
+    await expect(call).rejects.toMatchObject({
+      name: "AbortError",
+      message: "Remote Agent call aborted",
+    });
+    expect(handleOutbound).not.toHaveBeenCalled();
+    expect(router.pendingCount).toBe(0);
+    router.destroy();
+  });
+
   function completeCall(router: HubMessageRouter, callId: string, content: string, error?: Error) {
     // Same settle path an inbound a2a_response for this call takes.
     (

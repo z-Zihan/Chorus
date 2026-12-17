@@ -457,6 +457,16 @@ export class HubMessageRouter {
     context: ConversationContext,
     onDeliveryStatus?: DeliveryStatusListener,
   ): Promise<string> {
+    // A call whose caller has already given up must never reach the remote
+    // Hub: it would execute there, and the cancel listener below can't fire
+    // for a signal that is already aborted, so nothing would ever stop it.
+    if (context.signal?.aborted) {
+      logger.info(
+        { toHubId, toAgentId, conversationId: context.conversationId },
+        "Skipped a2a_call because the caller already aborted",
+      );
+      throw abortReason(context.signal);
+    }
     const messageId = randomUUID();
     if (onDeliveryStatus) {
       this.deliveryListeners.set(messageId, {
@@ -754,13 +764,7 @@ export class HubMessageRouter {
       timer.unref();
       const pending: PendingMessage = { resolve, reject, timer, signal };
       if (signal) {
-        pending.abort = () => {
-          const reason =
-            signal.reason instanceof Error
-              ? signal.reason
-              : new DOMException("Remote Agent call aborted", "AbortError");
-          this.settlePending(messageId, "", reason);
-        };
+        pending.abort = () => this.settlePending(messageId, "", abortReason(signal));
         signal.addEventListener("abort", pending.abort, { once: true });
       }
       this.pendingOutbound.set(messageId, pending);
@@ -843,6 +847,12 @@ export class HubMessageRouter {
     const oldest = this.seenMessageIds.values().next().value;
     if (oldest) this.seenMessageIds.delete(oldest);
   }
+}
+
+function abortReason(signal: AbortSignal): Error {
+  return signal.reason instanceof Error
+    ? signal.reason
+    : new DOMException("Remote Agent call aborted", "AbortError");
 }
 
 function signingData(
