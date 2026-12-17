@@ -31,7 +31,12 @@ import type { AgentRegistry } from "./registry";
 import { logger } from "../utils/logger";
 import type { HubMessageRouter } from "../hub/message-router";
 import type { RelayClient } from "../hub/relay-client";
-import { buildAgentHandoff } from "./handoff";
+import {
+  buildAgentHandoff,
+  UNANSWERED_HOP_REASON_TEXT,
+  type UnansweredHop,
+  type UnansweredHopReason,
+} from "./handoff";
 import {
   buildCollaborationStatus,
   type CollaborationCallRecord,
@@ -92,7 +97,7 @@ interface ConfirmationObserver {
   onSettle(result: A2AAuthorizationResult): void;
 }
 
-export type UnansweredHopReason = "timeout" | "cancelled" | "blocked" | "round_limit" | "error";
+export type { UnansweredHop, UnansweredHopReason } from "./handoff";
 
 /**
  * One mention forward from an Agent's reply to another Agent. `interrupted`
@@ -108,21 +113,6 @@ interface CollaborationHop {
   outcome:
     "pending" | "answered" | "interrupted" | Exclude<UnansweredHopReason, "timeout" | "cancelled">;
 }
-
-export interface UnansweredHop {
-  fromAgentId: string;
-  toAgentId: string;
-  parentMessageId?: string;
-  reason: UnansweredHopReason;
-}
-
-const UNANSWERED_HOP_REASON_TEXT: Record<UnansweredHopReason, string> = {
-  timeout: "timed out",
-  cancelled: "cancelled",
-  blocked: "blocked by the A2A permission gate",
-  round_limit: "round limit reached",
-  error: "failed",
-};
 
 export class AgentRuntime {
   private readonly controllers = new Map<string, AbortController>();
@@ -798,6 +788,8 @@ export class AgentRuntime {
           history: this.repository.listMessages(conversationId),
           round: collaborationRun.roundsUsed,
           maxRounds: collaborationRun.maxRounds,
+          toAgentId,
+          agentName: (agentId) => this.registry.get(agentId)?.name ?? agentId,
         })
       : content;
     await this.routeMessageToAgent(
