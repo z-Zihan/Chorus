@@ -567,6 +567,37 @@ describe("A2ABus adapter context", () => {
     expect(summary).toHaveLength(1_200);
     expect(summary).toBe(`${full.slice(0, 1_197)}...`);
   });
+
+  it("carries the callee's own unanswered requests from its previous turn into the handoff", async () => {
+    const { adapter, handleA2ACall } = doneAdapter();
+    const registry = createRegistry(adapter, {
+      get: (id) => ({ id, name: id === "third" ? "Third Bot" : id }),
+    });
+    const bus = new A2ABus(registry, defaultOptions);
+    const notice = (fromAgentId: string, toAgentId: string): Message => ({
+      ...message("agent", "chorus-system", `[system] stopped ${fromAgentId}`),
+      metadata: { a2aUnansweredHops: [{ fromAgentId, toAgentId, reason: "round_limit" }] },
+    });
+
+    await collect(
+      bus.call("caller", "callee", "work", {
+        conversationId: "conversation-1",
+        history: [message("agent", "callee", "@Third check it"), notice("callee", "third")],
+      }),
+    );
+    await collect(
+      bus.call("caller", "callee", "work", {
+        conversationId: "conversation-1",
+        history: [message("agent", "caller", "@Third check it"), notice("caller", "third")],
+      }),
+    );
+
+    const [own, others] = handleA2ACall.mock.calls.map((call) => call[1]);
+    expect(own).toContain(
+      "Unanswered requests from your previous turn: Third Bot — round limit reached.",
+    );
+    expect(others).not.toContain("Unanswered requests");
+  });
 });
 
 describe("A2ABus call timeout selection", () => {

@@ -115,6 +115,8 @@ export class A2ABus implements A2ABusLike {
       fromAgent: this.registry.get(fromAgentId)?.name ?? fromAgentId,
       toAgent: this.registry.get(toAgentId)?.name ?? toAgentId,
       history: context.history,
+      toAgentId,
+      agentName: (agentId) => this.registry.get(agentId)?.name ?? agentId,
     });
     const remoteHubId = this.registry.getRemoteAgentHub(toAgentId);
     if (remoteHubId) {

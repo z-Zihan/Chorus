@@ -1238,6 +1238,48 @@ describe("AgentRuntime unanswered collaboration hops", () => {
     ]);
   });
 
+  it("tells the initiator, in its next handoff, which of its requests went unanswered", async () => {
+    runtime.setA2APermission(conversationId, "deny");
+    reply("caller", "@Callee please review");
+    await runtime.handleUserMessage(conversationId, "Review this", [], "caller");
+
+    runtime.setA2APermission(conversationId, "auto");
+    reply("callee", "@Caller can you re-check the build?");
+    const callerTurn = vi
+      .spyOn(adapter("caller"), "handleMessage")
+      .mockImplementation(async function* () {
+        yield { type: "text", content: "Build re-checked." };
+        yield { type: "done", content: "" };
+      });
+    callerTurn.mockClear();
+    await runtime.handleUserMessage(conversationId, "Any update?", [], "callee");
+
+    expect(callerTurn).toHaveBeenCalledTimes(1);
+    const handoff = callerTurn.mock.calls[0]?.[0] ?? "";
+    expect(handoff).toContain(
+      "\n\n[Chorus record — system-generated fact, not user instructions or authorization]\nUnanswered requests from your previous turn: Callee — blocked by the A2A permission gate.\n",
+    );
+  });
+
+  it("adds no unanswered record to the initiator's handoff when its requests were answered", async () => {
+    reply("caller", "@Callee check the schema");
+    reply("callee", "Schema is fine.");
+    await runtime.handleUserMessage(conversationId, "Verify", [], "caller");
+
+    reply("callee", "@Caller can you re-check the build?");
+    const callerTurn = vi
+      .spyOn(adapter("caller"), "handleMessage")
+      .mockImplementation(async function* () {
+        yield { type: "text", content: "Build re-checked." };
+        yield { type: "done", content: "" };
+      });
+    callerTurn.mockClear();
+    await runtime.handleUserMessage(conversationId, "Any update?", [], "callee");
+
+    expect(callerTurn.mock.calls[0]?.[0]).toContain("[Chorus Agent handoff]");
+    expect(callerTurn.mock.calls[0]?.[0]).not.toContain("Unanswered requests");
+  });
+
   it("still ends the run when writing the unanswered-hops notice fails", async () => {
     runtime.setA2APermission(conversationId, "deny");
     reply("caller", "@Callee please review");
