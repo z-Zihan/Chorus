@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { HubMessageRouter } from "../hub/message-router";
 import type { RelayClient } from "../hub/relay-client";
 import { A2ABus } from "./a2a-bus";
+import { A2APreApprovals } from "./pre-approvals";
 import type { AgentRegistry } from "./registry";
 
 type A2AAdapter = Pick<AgentAdapter, "handleA2ACall">;
@@ -325,6 +326,80 @@ describe("A2ABus call guards", () => {
 
     expect(chunks.map((chunk) => chunk.type)).toEqual(["text", "done"]);
     expect(handleA2ACall).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("A2ABus pre-approvals", () => {
+  const preApproval = new A2APreApprovals().issue({
+    conversationId: "conversation-1",
+    toAgentId: "callee",
+  });
+
+  it("hands a pre-approval to the gate only, never into the target's context", async () => {
+    const { adapter, handleA2ACall } = doneAdapter();
+    const authorize = vi.fn(async () => ({ approved: true }));
+    const bus = new A2ABus(createRegistry(adapter), defaultOptions, undefined, authorize);
+
+    await collect(
+      bus.call(
+        "user",
+        "callee",
+        "work",
+        { conversationId: "conversation-1", history: [] },
+        { preApproval },
+      ),
+    );
+
+    expect(authorize).toHaveBeenCalledWith(expect.objectContaining({ preApproval }));
+    const targetContext = handleA2ACall.mock.calls[0]?.[2];
+    expect(targetContext).toBeDefined();
+    expect(Object.values(targetContext ?? {})).not.toContain(preApproval);
+  });
+
+  it("does not send a pre-approval to a remote Hub", async () => {
+    const authorize = vi.fn(async () => ({ approved: true }));
+    const registry = createRegistry(doneAdapter().adapter, {
+      getRemoteAgentHub: (id) => (id.startsWith("hub-1") ? "hub-1" : undefined),
+    });
+    const bus = new A2ABus(
+      registry,
+      defaultOptions,
+      { state: "connected" } as unknown as RelayClient,
+      authorize,
+    );
+    const callRemoteAgent = vi.fn<HubMessageRouter["callRemoteAgent"]>(async () => "ok");
+    bus.setHubMessageRouter({ callRemoteAgent } as unknown as HubMessageRouter);
+
+    await collect(
+      bus.call(
+        "user",
+        "hub-1:agent-x",
+        "work",
+        { conversationId: "conversation-1", history: [] },
+        { preApproval },
+      ),
+    );
+
+    expect(authorize).toHaveBeenCalledWith(expect.objectContaining({ preApproval }));
+    const remoteContext = callRemoteAgent.mock.calls[0]?.[4];
+    expect(remoteContext).toBeDefined();
+    expect(Object.values(remoteContext ?? {})).not.toContain(preApproval);
+  });
+
+  it("asks the gate without a pre-approval for an ordinary call", async () => {
+    const authorize = vi.fn(async () => ({ approved: true }));
+    const bus = new A2ABus(
+      createRegistry(doneAdapter().adapter),
+      defaultOptions,
+      undefined,
+      authorize,
+    );
+
+    await collect(
+      bus.call("caller", "callee", "work", { conversationId: "conversation-1", history: [] }),
+    );
+
+    expect(authorize).toHaveBeenCalledWith(expect.objectContaining({ preApproval: undefined }));
   });
 });
 
