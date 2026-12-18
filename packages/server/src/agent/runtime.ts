@@ -34,6 +34,7 @@ import type { RelayClient } from "../hub/relay-client";
 import {
   buildAgentHandoff,
   UNANSWERED_HOP_REASON_TEXT,
+  withUnansweredRecord,
   type UnansweredHop,
   type UnansweredHopReason,
 } from "./handoff";
@@ -393,10 +394,25 @@ export class AgentRuntime {
       conversation.agentIds.length > 1 && a2aMode !== "off"
         ? this.createCollaborationRun(conversationId, userMessage.id, content)
         : undefined;
+    // A user message reaches its Agent without a handoff, so the handoff's
+    // record of the Agent's own unanswered requests from its previous turn is
+    // attached here instead. Read before routing: the reply placeholder is a
+    // message from the Agent and would end "previous turn". Remote Agents get
+    // the message through the A2A bus, which builds a handoff of its own.
+    const history = this.repository.listMessages(conversationId);
+    const agentName = (agentId: string) => this.registry.get(agentId)?.name ?? agentId;
     try {
       await Promise.all(
         targetAgentIds.map((agentId) =>
-          this.routeMessageToAgent(conversationId, agentId, content, mentions, collaborationRun),
+          this.routeMessageToAgent(
+            conversationId,
+            agentId,
+            this.registry.getRemoteAgentHub(agentId)
+              ? content
+              : withUnansweredRecord(content, history, agentId, agentName),
+            mentions,
+            collaborationRun,
+          ),
         ),
       );
     } finally {

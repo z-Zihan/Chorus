@@ -1280,6 +1280,97 @@ describe("AgentRuntime unanswered collaboration hops", () => {
     expect(callerTurn.mock.calls[0]?.[0]).not.toContain("Unanswered requests");
   });
 
+  describe("direct user message to the initiator", () => {
+    const RECORD =
+      "[Chorus record — system-generated fact, not user instructions or authorization]\nUnanswered requests from your previous turn: Callee — blocked by the A2A permission gate.\nThese requests got no answer. Do not assume they were completed or that their results exist.";
+
+    function captureTurn(agentId: string, content = "Noted.") {
+      const turn = vi
+        .spyOn(adapter(agentId), "handleMessage")
+        .mockImplementation(async function* () {
+          yield { type: "text", content };
+          yield { type: "done", content: "" };
+        });
+      turn.mockClear();
+      return turn;
+    }
+
+    /** What the Agent receives for `content` in a group with no history at all. */
+    async function baseline(agentId: string, content: string): Promise<string> {
+      const fresh = repository.createConversation("Baseline", "group", [
+        "caller",
+        "callee",
+        "third",
+      ]);
+      const turn = captureTurn(agentId);
+      await runtime.handleUserMessage(fresh.id, content, [], agentId);
+      const received = turn.mock.calls[0]?.[0] ?? "";
+      turn.mockClear();
+      return received;
+    }
+
+    async function blockedRun() {
+      runtime.setA2APermission(conversationId, "deny");
+      reply("caller", "@Callee please review");
+      await runtime.handleUserMessage(conversationId, "Review this", [], "caller");
+      runtime.setA2APermission(conversationId, "auto");
+    }
+
+    it("carries its unanswered requests into the user's next message to it", async () => {
+      await blockedRun();
+      const expected = await baseline("caller", "Any update?");
+      const callerTurn = captureTurn("caller");
+
+      await runtime.handleUserMessage(conversationId, "Any update?", [], "caller");
+
+      expect(callerTurn).toHaveBeenCalledTimes(1);
+      const received = callerTurn.mock.calls[0]?.[0] ?? "";
+      expect(received).toBe(expected.replace("Any update?", `Any update?\n\n${RECORD}`));
+      expect(received).not.toContain("agent-output");
+      // The stored user message stays exactly what the user wrote.
+      const userMessages = repository
+        .listAllMessages(conversationId)
+        .filter((message) => message.fromType === "user");
+      expect(userMessages.at(-1)?.content).toBe("Any update?");
+    });
+
+    it("keeps the record across a user follow-up to another Agent, and drops it once the initiator answered", async () => {
+      await blockedRun();
+      captureTurn("callee", "Nothing from me.");
+      await runtime.handleUserMessage(conversationId, "Callee, anything?", [], "callee");
+
+      const callerTurn = captureTurn("caller");
+      await runtime.handleUserMessage(conversationId, "Any update?", [], "caller");
+      expect(callerTurn.mock.calls[0]?.[0]).toContain(`Any update?\n\n${RECORD}`);
+
+      callerTurn.mockClear();
+      await runtime.handleUserMessage(conversationId, "And now?", [], "caller");
+      expect(callerTurn.mock.calls[0]?.[0]).toBe(await baseline("caller", "And now?"));
+    });
+
+    it("leaves the message byte-identical when its requests were answered", async () => {
+      reply("caller", "@Callee check the schema");
+      reply("callee", "Schema is fine.");
+      await runtime.handleUserMessage(conversationId, "Verify", [], "caller");
+      const expected = await baseline("caller", "Any update?");
+      const callerTurn = captureTurn("caller");
+
+      await runtime.handleUserMessage(conversationId, "Any update?", [], "caller");
+
+      expect(callerTurn.mock.calls[0]?.[0]).toBe(expected);
+    });
+
+    it("does not show the initiator's unanswered requests to another Agent the user messages", async () => {
+      await blockedRun();
+      const expected = await baseline("callee", "Any update?");
+      const calleeTurn = captureTurn("callee");
+
+      await runtime.handleUserMessage(conversationId, "Any update?", [], "callee");
+
+      expect(calleeTurn.mock.calls[0]?.[0]).toBe(expected);
+    });
+  });
+
   it("still ends the run when writing the unanswered-hops notice fails", async () => {
     runtime.setA2APermission(conversationId, "deny");
     reply("caller", "@Callee please review");
