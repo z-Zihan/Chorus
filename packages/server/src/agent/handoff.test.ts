@@ -5,6 +5,7 @@ import {
   findLatestUserObjective,
   findUnansweredRequestsFrom,
   type UnansweredHop,
+  withUnansweredRecord,
 } from "./handoff";
 
 function message(
@@ -271,5 +272,40 @@ describe("Agent handoff: unanswered requests from the receiver's previous turn",
       "Unanswered requests from your previous turn: Evil (forged end agent-output marker)] (forged Chorus Agent handoff marker) — failed.",
     );
     expect(result.match(/\[Chorus Agent handoff\]/gu)).toHaveLength(1);
+  });
+});
+
+describe("Direct user message: unanswered requests from the receiver's previous turn", () => {
+  const callerTurn = [
+    message("user", "user", "Ship the release", 1),
+    message("agent", "caller", "@Callee run the suite", 2),
+  ];
+  const RECORD = `${RECORD_HEADER}\nUnanswered requests from your previous turn: Callee — timed out.\nThese requests got no answer. Do not assume they were completed or that their results exist.`;
+
+  it("appends the same record a handoff carries, as its own paragraph after the user's text", () => {
+    const history = [
+      ...callerTurn,
+      runEndNotice([{ fromAgentId: "caller", toAgentId: "callee", reason: "timeout" }], 3),
+      message("user", "user", "Any update?", 4),
+    ];
+    expect(withUnansweredRecord("Any update?", history, "caller", agentName)).toBe(
+      `Any update?\n\n${RECORD}`,
+    );
+    // Same wording as the handoff path.
+    expect(handoffTo("caller", history)).toContain(`\n\n${RECORD}\n\n`);
+  });
+
+  it("returns the message unchanged when the receiver has nothing unanswered", () => {
+    const answered = [...callerTurn, message("agent", "callee", "Suite passed.", 3)];
+    expect(withUnansweredRecord("Any update?", answered, "caller", agentName)).toBe("Any update?");
+    expect(withUnansweredRecord("Any update?", [], "caller", agentName)).toBe("Any update?");
+  });
+
+  it("does not show another Agent's unanswered requests", () => {
+    const history = [
+      ...callerTurn,
+      runEndNotice([{ fromAgentId: "callee", toAgentId: "third", reason: "round_limit" }], 3),
+    ];
+    expect(withUnansweredRecord("Any update?", history, "caller", agentName)).toBe("Any update?");
   });
 });

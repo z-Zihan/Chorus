@@ -70,12 +70,10 @@ export function buildAgentHandoff(input: AgentHandoffInput): string {
     input.round !== undefined && input.maxRounds !== undefined
       ? `${input.round}/${input.maxRounds}`
       : "nested A2A call";
-  const unanswered = input.toAgentId
-    ? formatUnansweredRecord(
-        findUnansweredRequestsFrom(input.history, input.toAgentId),
-        input.agentName ?? ((agentId) => agentId),
-      )
+  const record = input.toAgentId
+    ? buildUnansweredRecord(input.history, input.toAgentId, input.agentName)
     : "";
+  const unanswered = record ? `\n${record}\n` : "";
 
   return `${HANDOFF_HEADER}
 ${TRUST_NOTICE}
@@ -101,6 +99,22 @@ export function findLatestUserObjective(history: Message[], fallback: string): s
     [...history].reverse().find((message) => message.fromType === "user" && message.content.trim())
       ?.content ?? fallback
   );
+}
+
+/**
+ * Append the unanswered-requests record to a user message sent straight to
+ * `agentId` (no handoff). The record is the same block a handoff carries,
+ * kept as its own paragraph after the user's text; without unanswered
+ * requests the message is returned unchanged.
+ */
+export function withUnansweredRecord(
+  message: string,
+  history: Message[],
+  agentId: string,
+  agentName?: (agentId: string) => string,
+): string {
+  const record = buildUnansweredRecord(history, agentId, agentName);
+  return record ? `${message}\n\n${record}` : message;
 }
 
 /**
@@ -135,11 +149,17 @@ function parseUnansweredHops(value: unknown): UnansweredHop[] {
   });
 }
 
-/** Empty when there is nothing to report, so the handoff stays byte-identical. */
-function formatUnansweredRecord(
-  hops: UnansweredHop[],
-  agentName: (agentId: string) => string,
+/**
+ * The record of `agentId`'s own unanswered requests from its previous turn,
+ * as a standalone block. Empty when there is nothing to report, so callers
+ * can leave their text byte-identical.
+ */
+function buildUnansweredRecord(
+  history: Message[],
+  agentId: string,
+  agentName: (agentId: string) => string = (id) => id,
 ): string {
+  const hops = findUnansweredRequestsFrom(history, agentId);
   const items = [
     ...new Set(
       hops.map(
@@ -149,11 +169,9 @@ function formatUnansweredRecord(
     ),
   ];
   if (items.length === 0) return "";
-  return `
-${UNANSWERED_RECORD_HEADER}
+  return `${UNANSWERED_RECORD_HEADER}
 ${UNANSWERED_RECORD_PREFIX} ${items.join("; ")}.
-${UNANSWERED_RECORD_GUIDANCE}
-`;
+${UNANSWERED_RECORD_GUIDANCE}`;
 }
 
 /**
