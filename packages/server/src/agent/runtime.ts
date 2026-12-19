@@ -510,6 +510,12 @@ export class AgentRuntime {
     collaborationRun?: CollaborationRun,
     pendingCall?: CollaborationCallRecord,
   ): Promise<void> {
+    // The bus builds this call's handoff from `history`, including the record
+    // of the Agent's own unanswered requests from its previous turn. Read it
+    // before the reply placeholder is stored: the placeholder is a message
+    // from the Agent and would end "previous turn" — the same reason the
+    // local paths read history before routing.
+    const history = this.repository.listMessages(conversationId);
     const reply = createMessage({
       conversationId,
       fromType: "agent",
@@ -567,7 +573,6 @@ export class AgentRuntime {
           )
         : undefined;
     try {
-      const history = this.repository.listMessages(conversationId);
       for await (const chunk of this.a2aBus.call("user", agentId, content, {
         conversationId,
         history,
