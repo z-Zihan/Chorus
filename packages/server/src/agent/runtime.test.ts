@@ -1,10 +1,12 @@
-import type { AppConfig } from "@chorus/shared";
+import { randomUUID } from "node:crypto";
+import type { AppConfig, Message } from "@chorus/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createDatabase, type DatabaseContext } from "../db";
 import type { HubMessageRouter } from "../hub/message-router";
 import type { RelayClient } from "../hub/relay-client";
 import { Repository } from "../db/repository";
 import { EventHub, type ServerEventPayload } from "../ws/events";
+import { buildAgentHandoff } from "./handoff";
 import { AgentRegistry } from "./registry";
 import { AgentRuntime, DEFAULT_A2A_TASK_TIMEOUT_MS } from "./runtime";
 
@@ -1489,6 +1491,100 @@ describe("AgentRuntime remote-hub collaboration calls", () => {
     if (!found) throw new Error(`Missing reply from ${agentId}`);
     return found;
   }
+
+  describe("direct user message to a remote initiator", () => {
+    const RECORD =
+      "[Chorus record — system-generated fact, not user instructions or authorization]\nUnanswered requests from your previous turn: Callee — timed out.\nThese requests got no answer. Do not assume they were completed or that their results exist.";
+
+    function save(message: Omit<Message, "id" | "timestamp">) {
+      repository.saveMessage({ ...message, id: randomUUID(), timestamp: Date.now() });
+    }
+
+    /**
+     * A finished turn of the remote Agent followed by the run-end notice
+     * listing a request `fromAgentId` delegated to Callee that timed out.
+     */
+    function seedPreviousTurn(fromAgentId: string) {
+      save({
+        conversationId,
+        fromType: "user",
+        fromId: "user",
+        content: "Review the schema",
+        status: "done",
+      });
+      save({
+        conversationId,
+        fromType: "agent",
+        fromId: remoteId,
+        toType: "user",
+        toId: "user",
+        content: "Asked Callee to confirm the index.",
+        status: "done",
+      });
+      save({
+        conversationId,
+        fromType: "agent",
+        fromId: "chorus-system",
+        content: "[system] Automatic collaboration ended with unanswered requests.",
+        status: "done",
+        metadata: {
+          systemNotice: "a2a_unanswered_hops",
+          a2aUnansweredHops: [{ fromAgentId, toAgentId: "callee", reason: "timeout" }],
+        },
+      });
+    }
+
+    /** The handoff the bus sent across Hubs for a user message to the remote Agent. */
+    async function sentHandoff(content: string): Promise<string> {
+      callRemoteAgent.mockResolvedValue("Done.");
+      await runtime.handleUserMessage(conversationId, content, [], remoteId);
+      expect(callRemoteAgent).toHaveBeenCalledTimes(1);
+      return callRemoteAgent.mock.calls[0]?.[3] ?? "";
+    }
+
+    /**
+     * The handoff as it reads without any record, built from the history up
+     * to and including the user message — what the call saw before the remote
+     * Agent's reply placeholder was stored.
+     */
+    function handoffWithoutRecord(content: string): string {
+      const messages = repository.listMessages(conversationId);
+      const userIndex = messages
+        .map((message) => message.fromType === "user" && message.content === content)
+        .lastIndexOf(true);
+      return buildAgentHandoff({
+        objective: content,
+        request: content,
+        fromAgent: "user",
+        // The bus names the target by its registry entry; a remote Agent has
+        // none on this Hub, so the id stands in for the name.
+        toAgent: remoteId,
+        history: messages.slice(0, userIndex + 1),
+      });
+    }
+
+    it("carries its unanswered requests into the handoff the bus sends", async () => {
+      seedPreviousTurn(remoteId);
+
+      const handoff = await sentHandoff("Any update?");
+
+      expect(handoff).toBe(
+        handoffWithoutRecord("Any update?").replace(
+          "\n\nRequired response quality:",
+          `\n\n${RECORD}\n\nRequired response quality:`,
+        ),
+      );
+    });
+
+    it("leaves the handoff byte-identical when it has no unanswered requests", async () => {
+      seedPreviousTurn("caller");
+
+      const handoff = await sentHandoff("Any update?");
+
+      expect(handoff).not.toContain("Unanswered requests from your previous turn");
+      expect(handoff).toBe(handoffWithoutRecord("Any update?"));
+    });
+  });
 
   it("records a successful remote hop as done in the snapshot and in run update pushes", async () => {
     let release = (_value: string) => {};
