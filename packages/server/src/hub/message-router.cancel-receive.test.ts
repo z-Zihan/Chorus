@@ -10,7 +10,11 @@ import type { ConnectionManager } from "./connection-manager.js";
 import { encryptPayload, generateHubKeypair, signEnvelope } from "./crypto.js";
 import type { DirectoryService } from "./directory.js";
 import type { HubIdentity } from "./identity.js";
-import { HubMessageRouter } from "./message-router.js";
+import {
+  CANCEL_TOMBSTONE_TTL_MS,
+  HubMessageRouter,
+  MAX_CANCEL_TOMBSTONES,
+} from "./message-router.js";
 import type { RelayClient } from "./relay-client.js";
 import { TrustStore } from "./trust-store.js";
 
@@ -505,6 +509,154 @@ describe("HubMessageRouter receiving a2a_cancel", () => {
       }),
     );
     expect(routingErrors).toEqual([]);
+  });
+
+  describe("when the a2a_cancel arrives before its a2a_call", () => {
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    /** Early cancels Hub B is still holding, keyed by call id. */
+    function tombstonesOfB(): Map<string, unknown> {
+      return (routerB as unknown as { cancelTombstones: Map<string, unknown> }).cancelTombstones;
+    }
+
+    /** Deliver an a2a_call for `callId` straight to Hub B, as Hub A would put it on the wire. */
+    async function sendCall(callId: string) {
+      const envelope = await seal(hubA, hubB, {
+        protocolVersion: 2,
+        messageType: "a2a_call",
+        conversationId: roomId,
+        messageId: callId,
+        content: "Please review",
+        fromAgentId: "user",
+        toAgentId: "callee",
+        metadata: { targetAgentId: "callee", a2aThreadId: `thread-${callId}` },
+        fromUserId: "user-a",
+        fromUserName: "user-a",
+      });
+      await routerB.onEnvelope(envelope, relayB.relayClient);
+    }
+
+    it("does not run the call and reports it cancelled when the Relay replays the cancel first", async () => {
+      heldForB = [];
+      const controller = new AbortController();
+      const { result, callId } = await startCall(controller.signal);
+      controller.abort(new DOMException("Agent collaboration cancelled", "AbortError"));
+      await expect(result).resolves.toMatchObject({ ok: false });
+      await vi.waitFor(() => expect(heldForB).toHaveLength(2));
+      const [call, cancel] = heldForB;
+      heldForB = undefined;
+      if (!call || !cancel) throw new Error("Expected the call and its cancel");
+
+      // Out of order: the cancel is replayed ahead of the call it cancels.
+      relayB.deliverOffline([cancel, call]);
+
+      await vi.waitFor(() =>
+        expect(responsesFromB(callId)[0]).toMatchObject({
+          toHubId: hubA.publicKey,
+          content: "Remote A2A call cancelled by peer",
+          metadata: { correlationId: callId, error: true },
+        }),
+      );
+      expect(executionAcksFromB(callId)).toEqual(["accepted", "error"]);
+      // The callee never ran, and the early cancel was used up.
+      expect(adapterSignals).toHaveLength(0);
+      expect(tombstonesOfB().size).toBe(0);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(responsesFromB(callId)).toHaveLength(1);
+      expect(routingErrors).toEqual([]);
+    });
+
+    it("leaves no record and no timer behind when the call never comes", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const callId = crypto.randomUUID();
+
+      await sendCancel(hubA, "user-a", callId, { correlationId: callId });
+      expect(tombstonesOfB().has(callId)).toBe(true);
+      expect(vi.getTimerCount()).toBe(1);
+
+      vi.advanceTimersByTime(CANCEL_TOMBSTONE_TTL_MS - 1);
+      expect(tombstonesOfB().has(callId)).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(tombstonesOfB().size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(outboundB).not.toHaveBeenCalled();
+      expect(routingErrors).toEqual([]);
+    });
+
+    it("runs the call normally once the early cancel has expired", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const callId = crypto.randomUUID();
+      await sendCancel(hubA, "user-a", callId, { correlationId: callId });
+      vi.advanceTimersByTime(CANCEL_TOMBSTONE_TTL_MS);
+      expect(tombstonesOfB().size).toBe(0);
+
+      await sendCall(callId);
+
+      await adapterStarted.promise;
+      expect(adapterSignals).toHaveLength(1);
+      expect(adapterSignals[0]?.aborted).toBe(false);
+      expect(responsesFromB(callId)).toHaveLength(0);
+      // And a cancel now reaches the running call through the normal path.
+      await sendCancel(hubA, "user-a", callId, { correlationId: callId });
+      await vi.waitFor(() => expect(adapterSignals[0]?.aborted).toBe(true));
+      expect(tombstonesOfB().size).toBe(0);
+      expect(routingErrors).toEqual([]);
+    });
+
+    it("uses an early cancel only once", async () => {
+      const callId = crypto.randomUUID();
+      await sendCancel(hubA, "user-a", callId, { correlationId: callId });
+      await sendCall(callId);
+      await vi.waitFor(() => expect(responsesFromB(callId)).toHaveLength(1));
+      expect(tombstonesOfB().size).toBe(0);
+
+      // A second, distinct delivery of the same call id is not refused again.
+      await sendCall(callId);
+      await adapterStarted.promise;
+      expect(adapterSignals).toHaveLength(1);
+      await sendCancel(hubA, "user-a", callId, { correlationId: callId });
+      await vi.waitFor(() => expect(responsesFromB(callId)).toHaveLength(2));
+      expect(routingErrors).toEqual([]);
+    });
+
+    it("drops the oldest early cancel beyond the cap without leaking its timer", async () => {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const remember = (
+        routerB as unknown as { rememberCancelledCall(callId: string): void }
+      ).rememberCancelledCall.bind(routerB);
+      const ids = Array.from({ length: MAX_CANCEL_TOMBSTONES }, () => crypto.randomUUID());
+      for (const id of ids) remember(id);
+      expect(tombstonesOfB().size).toBe(MAX_CANCEL_TOMBSTONES);
+
+      // One more, through the real receive path, pushes out the oldest.
+      const newest = crypto.randomUUID();
+      await sendCancel(hubA, "user-a", newest, { correlationId: newest });
+      expect(tombstonesOfB().size).toBe(MAX_CANCEL_TOMBSTONES);
+      expect(tombstonesOfB().has(ids[0] ?? "")).toBe(false);
+      expect(tombstonesOfB().has(ids[1] ?? "")).toBe(true);
+      expect(tombstonesOfB().has(newest)).toBe(true);
+      expect(vi.getTimerCount()).toBe(MAX_CANCEL_TOMBSTONES);
+
+      // The evicted id's call runs; the newest is still refused.
+      await sendCall(newest);
+      await vi.waitFor(() =>
+        expect(responsesFromB(newest)[0]).toMatchObject({ metadata: { error: true } }),
+      );
+      expect(adapterSignals).toHaveLength(0);
+      await sendCall(ids[0] ?? "");
+      await adapterStarted.promise;
+      expect(adapterSignals).toHaveLength(1);
+      await sendCancel(hubA, "user-a", ids[0] ?? "", { correlationId: ids[0] });
+      await vi.waitFor(() => expect(adapterSignals[0]?.aborted).toBe(true));
+
+      // Everything left expires on schedule; nothing outlives the window.
+      vi.advanceTimersByTime(CANCEL_TOMBSTONE_TTL_MS);
+      expect(tombstonesOfB().size).toBe(0);
+      expect(vi.getTimerCount()).toBe(0);
+      expect(routingErrors).toEqual([]);
+    });
   });
 });
 

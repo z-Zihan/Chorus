@@ -33,6 +33,19 @@ const DEFAULT_REMOTE_CALL_TIMEOUT_MS = DEFAULT_A2A_CALL_TIMEOUT_MINUTES * 60_000
 const MIN_REMOTE_CALL_TIMEOUT_MS = MIN_A2A_CALL_TIMEOUT_MS;
 const MAX_REMOTE_CALL_TIMEOUT_MS = MAX_A2A_CALL_TIMEOUT_MS;
 const MAX_SEEN_MESSAGES = 1_000;
+/**
+ * How long an a2a_cancel that found no running call is remembered, waiting for
+ * the call it names to show up late (relay reordering, the caller's own offline
+ * queue re-sending the call after the cancel, or the gap before an accepted
+ * call is registered). The longest a caller can still be waiting on a call is
+ * the maximum A2A call timeout, so past that a late call is no longer wanted by
+ * anyone either way. Call ids are fresh per call and never reused for a retry,
+ * so a long window cannot block a legitimate call.
+ */
+export const CANCEL_TOMBSTONE_TTL_MS = MAX_A2A_CALL_TIMEOUT_MS;
+/** Upper bound on remembered early cancels; the oldest is dropped beyond it. */
+export const MAX_CANCEL_TOMBSTONES = 1_000;
+const PEER_CANCELLED_MESSAGE = "Remote A2A call cancelled by peer";
 const OFFLINE_PURGE_INTERVAL_MS = 60 * 60 * 1000;
 
 interface PendingMessage {
@@ -62,6 +75,8 @@ interface LocalUserIdentity {
 export class HubMessageRouter {
   private readonly pendingOutbound = new Map<string, PendingMessage>();
   private readonly seenMessageIds = new Set<string>();
+  /** Call ids cancelled before their a2a_call arrived, each with its expiry timer. */
+  private readonly cancelTombstones = new Map<string, NodeJS.Timeout>();
   private readonly outboundPayloadByEnvelope = new Map<string, string>();
   private readonly deliveryListeners = new Map<
     string,
@@ -245,6 +260,8 @@ export class HubMessageRouter {
 
   destroy(): void {
     clearInterval(this.offlinePurgeTimer);
+    for (const timer of this.cancelTombstones.values()) clearTimeout(timer);
+    this.cancelTombstones.clear();
     this.removeRelayMessageListener?.();
     this.removeOfflineMessagesListener?.();
     this.removePresenceListener?.();
@@ -377,8 +394,16 @@ export class HubMessageRouter {
       this.resyncService.handleResyncResponse(payload.resyncResponse);
     } else if (payload.messageType === "a2a_cancel") {
       const callId = stringMetadata(payload.metadata, "correlationId") ?? payload.content;
-      if (!callId || !this.runtime.cancelRemoteA2ACall(callId)) {
-        logger.info({ fromHubId: envelope.from }, "Ignored a2a_cancel for an unknown call");
+      if (!callId) {
+        logger.info({ fromHubId: envelope.from }, "Ignored a2a_cancel without a call id");
+      } else if (!this.runtime.cancelRemoteA2ACall(callId)) {
+        // The cancel may have overtaken its call. Remember it for a while so
+        // the call is refused when it arrives instead of running anyway.
+        this.rememberCancelledCall(callId);
+        logger.info(
+          { fromHubId: envelope.from, callId },
+          "Kept a2a_cancel for a call that is not running",
+        );
       }
     }
   }
@@ -540,6 +565,19 @@ export class HubMessageRouter {
     payload: HubPayload,
     relayClient: RelayClient,
   ): Promise<void> {
+    // The caller cancelled this call before it got here: answer it the way a
+    // cancel during execution is answered, without running it. Checked right
+    // before the call is registered with the runtime, with no await between,
+    // so a cancel is either already remembered here or finds the running call.
+    if (this.takeCancelTombstone(payload.messageId)) {
+      logger.info(
+        { fromHubId, callId: payload.messageId },
+        "Refused an already-cancelled a2a_call",
+      );
+      await this.sendDeliveryAck(fromHubId, payload, envelopeId, "error");
+      await this.sendResponse(fromHubId, payload, PEER_CANCELLED_MESSAGE, true, relayClient);
+      return;
+    }
     const targetAgentId = payload.toAgentId ?? stringMetadata(payload.metadata, "targetAgentId");
     if (!targetAgentId) throw new Error("Inbound A2A call has no targetAgentId");
     const conversationId = requiredString(payload.conversationId, "conversationId", "A2A call");
@@ -846,6 +884,35 @@ export class HubMessageRouter {
     if (this.seenMessageIds.size <= MAX_SEEN_MESSAGES) return;
     const oldest = this.seenMessageIds.values().next().value;
     if (oldest) this.seenMessageIds.delete(oldest);
+  }
+
+  private rememberCancelledCall(callId: string): void {
+    const existing = this.cancelTombstones.get(callId);
+    if (existing) {
+      // A repeated cancel restarts the window and moves it to the newest slot.
+      clearTimeout(existing);
+      this.cancelTombstones.delete(callId);
+    }
+    const timer = setTimeout(() => {
+      this.cancelTombstones.delete(callId);
+    }, CANCEL_TOMBSTONE_TTL_MS);
+    timer.unref();
+    this.cancelTombstones.set(callId, timer);
+    while (this.cancelTombstones.size > MAX_CANCEL_TOMBSTONES) {
+      const oldest = this.cancelTombstones.keys().next().value;
+      if (oldest === undefined) break;
+      clearTimeout(this.cancelTombstones.get(oldest));
+      this.cancelTombstones.delete(oldest);
+    }
+  }
+
+  /** Remove and report a remembered early cancel; it only ever stops one call. */
+  private takeCancelTombstone(callId: string): boolean {
+    const timer = this.cancelTombstones.get(callId);
+    if (!timer) return false;
+    clearTimeout(timer);
+    this.cancelTombstones.delete(callId);
+    return true;
   }
 }
 
