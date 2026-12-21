@@ -126,6 +126,9 @@ export class HubMessageRouter {
     // Reload the processed-envelope dedup set so a restart cannot turn the
     // relay's offline resend (at-least-once) into a second agent execution.
     for (const id of repository.listProcessedEnvelopeIds?.() ?? []) this.seenMessageIds.add(id);
+    // Likewise reload early cancels, so a call cancelled before it arrived is
+    // still refused if it only shows up after a restart.
+    this.restoreCancelTombstones();
     this.offlinePurgeTimer = setInterval(() => {
       const purged = this.offlineStore.purgeExpired();
       if (purged > 0) logger.info({ purged }, "Purged expired offline Hub messages");
@@ -887,23 +890,13 @@ export class HubMessageRouter {
   }
 
   private rememberCancelledCall(callId: string): void {
-    const existing = this.cancelTombstones.get(callId);
-    if (existing) {
-      // A repeated cancel restarts the window and moves it to the newest slot.
-      clearTimeout(existing);
-      this.cancelTombstones.delete(callId);
-    }
-    const timer = setTimeout(() => {
-      this.cancelTombstones.delete(callId);
-    }, CANCEL_TOMBSTONE_TTL_MS);
-    timer.unref();
-    this.cancelTombstones.set(callId, timer);
-    while (this.cancelTombstones.size > MAX_CANCEL_TOMBSTONES) {
-      const oldest = this.cancelTombstones.keys().next().value;
-      if (oldest === undefined) break;
-      clearTimeout(this.cancelTombstones.get(oldest));
-      this.cancelTombstones.delete(oldest);
-    }
+    const expiresAt = Date.now() + CANCEL_TOMBSTONE_TTL_MS;
+    // A repeated cancel restarts the window and moves it to the newest slot.
+    this.scheduleCancelTombstone(callId, expiresAt);
+    this.writeCancelTombstone(callId, "remember", () =>
+      this.repository.rememberCancelTombstone?.(callId, expiresAt),
+    );
+    this.evictExcessCancelTombstones();
   }
 
   /** Remove and report a remembered early cancel; it only ever stops one call. */
@@ -912,7 +905,90 @@ export class HubMessageRouter {
     if (!timer) return false;
     clearTimeout(timer);
     this.cancelTombstones.delete(callId);
+    this.forgetPersistedCancelTombstone(callId);
     return true;
+  }
+
+  /**
+   * Reload early cancels persisted before a restart, so a call that was
+   * cancelled before it arrived is still refused when it arrives afterwards.
+   * Expired records are dropped, and at most MAX_CANCEL_TOMBSTONES (the newest)
+   * are kept.
+   */
+  private restoreCancelTombstones(): void {
+    let records: Array<{ callId: string; expiresAt: number }>;
+    try {
+      records = this.repository.listCancelTombstones?.() ?? [];
+    } catch (error) {
+      logger.warn({ err: error }, "Unable to load persisted early a2a_cancels");
+      return;
+    }
+    const now = Date.now();
+    const live: Array<{ callId: string; expiresAt: number }> = [];
+    for (const { callId, expiresAt } of records) {
+      if (expiresAt <= now) {
+        this.forgetPersistedCancelTombstone(callId);
+        continue;
+      }
+      // Never hold a record longer than one window from now, whatever was stored.
+      live.push({ callId, expiresAt: Math.min(expiresAt, now + CANCEL_TOMBSTONE_TTL_MS) });
+    }
+    // Oldest first, so the eviction order matches the order they were remembered in.
+    live.sort((a, b) => a.expiresAt - b.expiresAt);
+    for (const { callId, expiresAt } of live) this.scheduleCancelTombstone(callId, expiresAt);
+    this.evictExcessCancelTombstones();
+    if (this.cancelTombstones.size > 0) {
+      logger.info({ count: this.cancelTombstones.size }, "Restored persisted early a2a_cancels");
+    }
+  }
+
+  private scheduleCancelTombstone(callId: string, expiresAt: number): void {
+    const existing = this.cancelTombstones.get(callId);
+    if (existing) {
+      clearTimeout(existing);
+      this.cancelTombstones.delete(callId);
+    }
+    const timer = setTimeout(
+      () => {
+        this.cancelTombstones.delete(callId);
+        this.forgetPersistedCancelTombstone(callId);
+      },
+      Math.max(0, expiresAt - Date.now()),
+    );
+    timer.unref();
+    this.cancelTombstones.set(callId, timer);
+  }
+
+  private evictExcessCancelTombstones(): void {
+    while (this.cancelTombstones.size > MAX_CANCEL_TOMBSTONES) {
+      const oldest = this.cancelTombstones.keys().next().value;
+      if (oldest === undefined) break;
+      clearTimeout(this.cancelTombstones.get(oldest));
+      this.cancelTombstones.delete(oldest);
+      this.forgetPersistedCancelTombstone(oldest);
+    }
+  }
+
+  private forgetPersistedCancelTombstone(callId: string): void {
+    this.writeCancelTombstone(callId, "forget", () =>
+      this.repository.forgetCancelTombstone?.(callId),
+    );
+  }
+
+  /**
+   * Persisting an early cancel is best effort: the in-memory record already
+   * refuses the call, so a storage failure only costs surviving a restart.
+   */
+  private writeCancelTombstone(
+    callId: string,
+    action: "remember" | "forget",
+    write: () => void,
+  ): void {
+    try {
+      write();
+    } catch (error) {
+      logger.warn({ err: error, callId, action }, "Unable to persist early a2a_cancel");
+    }
   }
 }
 
