@@ -521,6 +521,11 @@ describe("HubMessageRouter receiving a2a_cancel", () => {
       return (routerB as unknown as { cancelTombstones: Map<string, unknown> }).cancelTombstones;
     }
 
+    /** Remote A2A calls Hub B's runtime currently has registered, keyed by call id. */
+    function remoteCallsOfB(): Map<string, unknown> {
+      return (runtime as unknown as { remoteA2ACalls: Map<string, unknown> }).remoteA2ACalls;
+    }
+
     /** Deliver an a2a_call for `callId` straight to Hub B, as Hub A would put it on the wire. */
     async function sendCall(callId: string) {
       const envelope = await seal(hubA, hubB, {
@@ -565,6 +570,61 @@ describe("HubMessageRouter receiving a2a_cancel", () => {
       expect(tombstonesOfB().size).toBe(0);
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(responsesFromB(callId)).toHaveLength(1);
+      expect(routingErrors).toEqual([]);
+    });
+
+    it("refuses a call whose cancel lands between its accepted ack and its registration", async () => {
+      const callId = crypto.randomUUID();
+      // Hold Hub B's "accepted" ack for this call: the call has been accepted
+      // but not yet handed to the runtime, the gap a concurrently dispatched
+      // a2a_cancel can fall into.
+      const ackGate = deferred();
+      const ackReached = deferred();
+      const ackTarget = routerB as unknown as {
+        sendDeliveryAck(
+          toHubId: string,
+          payload: HubPayload,
+          envelopeId: string,
+          status: string,
+        ): Promise<void>;
+      };
+      const sendDeliveryAck = ackTarget.sendDeliveryAck.bind(routerB);
+      vi.spyOn(ackTarget, "sendDeliveryAck").mockImplementation(
+        async (toHubId, payload, envelopeId, status) => {
+          if (status === "accepted" && payload.messageId === callId) {
+            ackReached.resolve();
+            await ackGate.promise;
+          }
+          return sendDeliveryAck(toHubId, payload, envelopeId, status);
+        },
+      );
+
+      const delivering = sendCall(callId);
+      await ackReached.promise;
+      expect(remoteCallsOfB().has(callId)).toBe(false);
+
+      // The cancel finds no running call yet, so it is kept for the call.
+      await sendCancel(hubA, "user-a", callId, { correlationId: callId });
+      expect(tombstonesOfB().has(callId)).toBe(true);
+
+      ackGate.resolve();
+      await delivering;
+
+      await vi.waitFor(() =>
+        expect(responsesFromB(callId)[0]).toMatchObject({
+          toHubId: hubA.publicKey,
+          content: "Remote A2A call cancelled by peer",
+          metadata: { correlationId: callId, error: true },
+        }),
+      );
+      expect(executionAcksFromB(callId)).toEqual(["accepted", "error"]);
+      // The callee never ran, nothing is left registered, and the cancel is used up.
+      expect(adapterSignals).toHaveLength(0);
+      expect(remoteCallsOfB().size).toBe(0);
+      expect(tombstonesOfB().size).toBe(0);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(responsesFromB(callId)).toHaveLength(1);
+      expect(adapterSignals).toHaveLength(0);
       expect(routingErrors).toEqual([]);
     });
 
