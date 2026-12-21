@@ -105,6 +105,10 @@ describe("HubMessageRouter receiving a2a_cancel", () => {
   let hubC: Keypair;
   let routerA: HubMessageRouter;
   let routerB: HubMessageRouter;
+  /** Hub B's router repository stub (no early-cancel persistence). */
+  let baseRouterRepository: Repository;
+  /** Replace Hub B's router with a fresh instance, as a Hub restart would. */
+  let restartB: (repositoryForB?: Repository) => void;
   let relayB: ReturnType<typeof relayStub>;
   /** Envelopes for Hub B are held here instead of delivered while B is "offline". */
   let heldForB: HubEnvelope[] | undefined;
@@ -233,26 +237,32 @@ describe("HubMessageRouter receiving a2a_cancel", () => {
       trustA,
       routerRepository,
     );
-    routerB = new HubMessageRouter(
-      identityOf(hubB),
-      routerRegistry([hubA, hubC]),
-      runtime,
-      relayB.relayClient,
-      transportFor(),
-      { id: "user-b", name: "User B" },
-      {} as DirectoryService,
-      trustB,
-      routerRepository,
-    );
+    baseRouterRepository = routerRepository;
+    restartB = (repositoryForB = routerRepository) => {
+      (routerB as HubMessageRouter | undefined)?.destroy();
+      routerB = new HubMessageRouter(
+        identityOf(hubB),
+        routerRegistry([hubA, hubC]),
+        runtime,
+        relayB.relayClient,
+        transportFor(),
+        { id: "user-b", name: "User B" },
+        {} as DirectoryService,
+        trustB,
+        repositoryForB,
+      );
+      routers.set(hubB.publicKey, routerB);
+      outboundB = vi.spyOn(routerB, "handleOutbound");
+    };
     routers.set(hubA.publicKey, routerA);
-    routers.set(hubB.publicKey, routerB);
     outboundA = vi.spyOn(routerA, "handleOutbound");
-    outboundB = vi.spyOn(routerB, "handleOutbound");
+    restartB();
   });
 
   afterEach(() => {
     routerA.destroy();
     routerB.destroy();
+    routerB = undefined as unknown as HubMessageRouter;
     database.sqlite.close();
     vi.restoreAllMocks();
   });
@@ -521,6 +531,11 @@ describe("HubMessageRouter receiving a2a_cancel", () => {
       return (routerB as unknown as { cancelTombstones: Map<string, unknown> }).cancelTombstones;
     }
 
+    /** Remote A2A calls Hub B's runtime currently has registered, keyed by call id. */
+    function remoteCallsOfB(): Map<string, unknown> {
+      return (runtime as unknown as { remoteA2ACalls: Map<string, unknown> }).remoteA2ACalls;
+    }
+
     /** Deliver an a2a_call for `callId` straight to Hub B, as Hub A would put it on the wire. */
     async function sendCall(callId: string) {
       const envelope = await seal(hubA, hubB, {
@@ -565,6 +580,61 @@ describe("HubMessageRouter receiving a2a_cancel", () => {
       expect(tombstonesOfB().size).toBe(0);
       await new Promise((resolve) => setTimeout(resolve, 20));
       expect(responsesFromB(callId)).toHaveLength(1);
+      expect(routingErrors).toEqual([]);
+    });
+
+    it("refuses a call whose cancel lands between its accepted ack and its registration", async () => {
+      const callId = crypto.randomUUID();
+      // Hold Hub B's "accepted" ack for this call: the call has been accepted
+      // but not yet handed to the runtime, the gap a concurrently dispatched
+      // a2a_cancel can fall into.
+      const ackGate = deferred();
+      const ackReached = deferred();
+      const ackTarget = routerB as unknown as {
+        sendDeliveryAck(
+          toHubId: string,
+          payload: HubPayload,
+          envelopeId: string,
+          status: string,
+        ): Promise<void>;
+      };
+      const sendDeliveryAck = ackTarget.sendDeliveryAck.bind(routerB);
+      vi.spyOn(ackTarget, "sendDeliveryAck").mockImplementation(
+        async (toHubId, payload, envelopeId, status) => {
+          if (status === "accepted" && payload.messageId === callId) {
+            ackReached.resolve();
+            await ackGate.promise;
+          }
+          return sendDeliveryAck(toHubId, payload, envelopeId, status);
+        },
+      );
+
+      const delivering = sendCall(callId);
+      await ackReached.promise;
+      expect(remoteCallsOfB().has(callId)).toBe(false);
+
+      // The cancel finds no running call yet, so it is kept for the call.
+      await sendCancel(hubA, "user-a", callId, { correlationId: callId });
+      expect(tombstonesOfB().has(callId)).toBe(true);
+
+      ackGate.resolve();
+      await delivering;
+
+      await vi.waitFor(() =>
+        expect(responsesFromB(callId)[0]).toMatchObject({
+          toHubId: hubA.publicKey,
+          content: "Remote A2A call cancelled by peer",
+          metadata: { correlationId: callId, error: true },
+        }),
+      );
+      expect(executionAcksFromB(callId)).toEqual(["accepted", "error"]);
+      // The callee never ran, nothing is left registered, and the cancel is used up.
+      expect(adapterSignals).toHaveLength(0);
+      expect(remoteCallsOfB().size).toBe(0);
+      expect(tombstonesOfB().size).toBe(0);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(responsesFromB(callId)).toHaveLength(1);
+      expect(adapterSignals).toHaveLength(0);
       expect(routingErrors).toEqual([]);
     });
 
@@ -656,6 +726,185 @@ describe("HubMessageRouter receiving a2a_cancel", () => {
       expect(tombstonesOfB().size).toBe(0);
       expect(vi.getTimerCount()).toBe(0);
       expect(routingErrors).toEqual([]);
+    });
+
+    describe("across a Hub restart", () => {
+      /** Hub B's router repository, with early cancels stored in the real database. */
+      function persistingRepository(overrides: Partial<Repository> = {}): Repository {
+        return Object.assign(Object.create(baseRouterRepository) as Repository, {
+          listCancelTombstones: vi.fn(() => repository.listCancelTombstones()),
+          rememberCancelTombstone: vi.fn((callId: string, expiresAt: number) =>
+            repository.rememberCancelTombstone(callId, expiresAt),
+          ),
+          forgetCancelTombstone: vi.fn((callId: string) =>
+            repository.forgetCancelTombstone(callId),
+          ),
+          ...overrides,
+        });
+      }
+
+      function storedCallIds(): string[] {
+        return repository.listCancelTombstones().map(({ callId }) => callId);
+      }
+
+      it("still refuses a call that arrives after a restart", async () => {
+        restartB(persistingRepository());
+        const callId = crypto.randomUUID();
+        await sendCancel(hubA, "user-a", callId, { correlationId: callId });
+        const [stored] = repository.listCancelTombstones();
+        expect(stored?.callId).toBe(callId);
+        expect(stored?.expiresAt).toBeGreaterThan(Date.now());
+        expect(stored?.expiresAt).toBeLessThanOrEqual(Date.now() + CANCEL_TOMBSTONE_TTL_MS);
+
+        // Hub B restarts between the cancel and its call.
+        restartB(persistingRepository());
+        expect(tombstonesOfB().has(callId)).toBe(true);
+        await sendCall(callId);
+
+        await vi.waitFor(() =>
+          expect(responsesFromB(callId)[0]).toMatchObject({
+            toHubId: hubA.publicKey,
+            content: "Remote A2A call cancelled by peer",
+            metadata: { correlationId: callId, error: true },
+          }),
+        );
+        expect(executionAcksFromB(callId)).toEqual(["accepted", "error"]);
+        expect(adapterSignals).toHaveLength(0);
+        expect(tombstonesOfB().size).toBe(0);
+        expect(storedCallIds()).toEqual([]);
+        expect(routingErrors).toEqual([]);
+      });
+
+      it("does not reload a record that expired while the Hub was down, and deletes it", async () => {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        restartB(persistingRepository());
+        const expired = crypto.randomUUID();
+        await sendCancel(hubA, "user-a", expired, { correlationId: expired });
+        const live = crypto.randomUUID();
+        vi.setSystemTime(Date.now() + CANCEL_TOMBSTONE_TTL_MS / 2);
+        await sendCancel(hubA, "user-a", live, { correlationId: live });
+        expect(storedCallIds().sort()).toEqual([expired, live].sort());
+
+        // Down past the first record's window, but not the second's.
+        vi.setSystemTime(Date.now() + CANCEL_TOMBSTONE_TTL_MS / 2);
+        restartB(persistingRepository());
+        expect([...tombstonesOfB().keys()]).toEqual([live]);
+        expect(storedCallIds()).toEqual([live]);
+        vi.useRealTimers();
+
+        // The expired call id is no longer refused.
+        await sendCall(expired);
+        await adapterStarted.promise;
+        expect(adapterSignals).toHaveLength(1);
+        expect(responsesFromB(expired)).toHaveLength(0);
+        await sendCancel(hubA, "user-a", expired, { correlationId: expired });
+        await vi.waitFor(() => expect(adapterSignals[0]?.aborted).toBe(true));
+        expect(routingErrors).toEqual([]);
+      });
+
+      it("expires a reloaded record on its original schedule", async () => {
+        vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+        restartB(persistingRepository());
+        const callId = crypto.randomUUID();
+        await sendCancel(hubA, "user-a", callId, { correlationId: callId });
+        vi.setSystemTime(Date.now() + 1_000);
+
+        restartB(persistingRepository());
+        expect(vi.getTimerCount()).toBe(1);
+        vi.advanceTimersByTime(CANCEL_TOMBSTONE_TTL_MS - 1_001);
+        expect(tombstonesOfB().has(callId)).toBe(true);
+        vi.advanceTimersByTime(1);
+        expect(tombstonesOfB().size).toBe(0);
+        expect(storedCallIds()).toEqual([]);
+        expect(vi.getTimerCount()).toBe(0);
+      });
+
+      it("does not refuse the call again after a restart once the record was used up", async () => {
+        restartB(persistingRepository());
+        const callId = crypto.randomUUID();
+        await sendCancel(hubA, "user-a", callId, { correlationId: callId });
+        await sendCall(callId);
+        await vi.waitFor(() => expect(responsesFromB(callId)).toHaveLength(1));
+        expect(storedCallIds()).toEqual([]);
+
+        restartB(persistingRepository());
+        expect(tombstonesOfB().size).toBe(0);
+        await sendCall(callId);
+        await adapterStarted.promise;
+        expect(adapterSignals).toHaveLength(1);
+        await sendCancel(hubA, "user-a", callId, { correlationId: callId });
+        await vi.waitFor(() => expect(adapterSignals[0]?.aborted).toBe(true));
+        expect(routingErrors).toEqual([]);
+      });
+
+      it("keeps only the newest records up to the cap on reload and deletes the rest", async () => {
+        const now = Date.now();
+        const ids = Array.from({ length: MAX_CANCEL_TOMBSTONES + 3 }, () => crypto.randomUUID());
+        ids.forEach((id, index) => repository.rememberCancelTombstone(id, now + 60_000 + index));
+
+        restartB(persistingRepository());
+
+        expect(tombstonesOfB().size).toBe(MAX_CANCEL_TOMBSTONES);
+        for (const id of ids.slice(0, 3)) expect(tombstonesOfB().has(id)).toBe(false);
+        expect([...tombstonesOfB().keys()]).toEqual(ids.slice(3));
+        expect(storedCallIds().sort()).toEqual(ids.slice(3).sort());
+        // The oldest kept record is the next to go when another cancel arrives.
+        const newest = crypto.randomUUID();
+        await sendCancel(hubA, "user-a", newest, { correlationId: newest });
+        expect(tombstonesOfB().has(ids[3] ?? "")).toBe(false);
+        expect(storedCallIds()).not.toContain(ids[3]);
+        expect(storedCallIds()).toContain(newest);
+        expect(storedCallIds()).toHaveLength(MAX_CANCEL_TOMBSTONES);
+      });
+
+      it("still refuses the call when persisting the record fails, without throwing", async () => {
+        const failing = () => {
+          throw new Error("disk full");
+        };
+        restartB(
+          persistingRepository({
+            rememberCancelTombstone: vi.fn(failing),
+            forgetCancelTombstone: vi.fn(failing),
+          }),
+        );
+        const callId = crypto.randomUUID();
+        await expect(
+          sendCancel(hubA, "user-a", callId, { correlationId: callId }),
+        ).resolves.toBeUndefined();
+        expect(tombstonesOfB().has(callId)).toBe(true);
+
+        await sendCall(callId);
+        await vi.waitFor(() =>
+          expect(responsesFromB(callId)[0]).toMatchObject({
+            content: "Remote A2A call cancelled by peer",
+            metadata: { error: true },
+          }),
+        );
+        expect(adapterSignals).toHaveLength(0);
+        expect(tombstonesOfB().size).toBe(0);
+        expect(routingErrors).toEqual([]);
+      });
+
+      it("starts empty when loading the records fails", async () => {
+        restartB(
+          persistingRepository({
+            listCancelTombstones: vi.fn(() => {
+              throw new Error("database locked");
+            }),
+          }),
+        );
+        expect(tombstonesOfB().size).toBe(0);
+      });
+
+      it("keeps records in memory only for a repository without persistence", async () => {
+        const callId = crypto.randomUUID();
+        await sendCancel(hubA, "user-a", callId, { correlationId: callId });
+        expect(tombstonesOfB().has(callId)).toBe(true);
+        expect(storedCallIds()).toEqual([]);
+
+        restartB();
+        expect(tombstonesOfB().size).toBe(0);
+      });
     });
   });
 });

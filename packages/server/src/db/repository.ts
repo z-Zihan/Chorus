@@ -15,7 +15,7 @@ import type {
   User,
   UserWithAgents,
 } from "@chorus/shared";
-import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNotNull, isNull, like, lt, or, sql } from "drizzle-orm";
 import { getUserKey, setUserKey } from "../credential-store.js";
 import { deriveUserId, generateUserKeyPair } from "../identity/user-keys.js";
 import type { TrustedHub, TrustLevel } from "../hub/trust-store.js";
@@ -36,6 +36,9 @@ import {
   userHubs,
   users,
 } from "./schema";
+
+/** app_settings key prefix for persisted early A2A cancels (see listCancelTombstones). */
+const CANCEL_TOMBSTONE_SETTING_PREFIX = "hub.cancel-tombstone:";
 
 export interface AgentListFilter {
   ownerId?: string;
@@ -1208,6 +1211,36 @@ export class Repository {
         target: appSettings.key,
         set: { value, updatedAt: now },
       })
+      .run();
+  }
+
+  /**
+   * Early A2A cancels (an a2a_cancel that arrived before its a2a_call), kept in
+   * app_settings as one row per call id so they survive a Hub restart. The value
+   * is the expiry time in epoch milliseconds.
+   */
+  listCancelTombstones(): Array<{ callId: string; expiresAt: number }> {
+    return this.context.db
+      .select({ key: appSettings.key, value: appSettings.value })
+      .from(appSettings)
+      .where(like(appSettings.key, `${CANCEL_TOMBSTONE_SETTING_PREFIX}%`))
+      .all()
+      .flatMap(({ key, value }) => {
+        if (!key.startsWith(CANCEL_TOMBSTONE_SETTING_PREFIX)) return [];
+        const expiresAt = Number(value);
+        if (!Number.isFinite(expiresAt)) return [];
+        return [{ callId: key.slice(CANCEL_TOMBSTONE_SETTING_PREFIX.length), expiresAt }];
+      });
+  }
+
+  rememberCancelTombstone(callId: string, expiresAt: number): void {
+    this.setSetting(`${CANCEL_TOMBSTONE_SETTING_PREFIX}${callId}`, String(expiresAt));
+  }
+
+  forgetCancelTombstone(callId: string): void {
+    this.context.db
+      .delete(appSettings)
+      .where(eq(appSettings.key, `${CANCEL_TOMBSTONE_SETTING_PREFIX}${callId}`))
       .run();
   }
 
