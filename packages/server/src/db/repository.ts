@@ -1227,6 +1227,7 @@ export class Repository {
       .all()
       .flatMap(({ key, value }) => {
         if (!key.startsWith(CANCEL_TOMBSTONE_SETTING_PREFIX)) return [];
+        if (value.trim() === "") return [];
         const expiresAt = Number(value);
         if (!Number.isFinite(expiresAt)) return [];
         return [{ callId: key.slice(CANCEL_TOMBSTONE_SETTING_PREFIX.length), expiresAt }];
