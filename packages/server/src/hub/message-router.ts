@@ -583,7 +583,27 @@ export class HubMessageRouter {
     }
     const targetAgentId = payload.toAgentId ?? stringMetadata(payload.metadata, "targetAgentId");
     if (!targetAgentId) throw new Error("Inbound A2A call has no targetAgentId");
-    const conversationId = requiredString(payload.conversationId, "conversationId", "A2A call");
+    const roomId = requiredString(payload.conversationId, "conversationId", "A2A call");
+    // The wire carries the Room's relay id, but the user's A2A permission (and
+    // the UI channel for confirmations) lives on the local conversation, whose
+    // id differs. Resolve it the same way the authorization gate does; if the
+    // Room no longer resolves, refuse rather than run under the default policy.
+    const conversationId = this.repository
+      .listConversations({ type: "cross_hub" })
+      .find(
+        (conversation) => conversation.id === roomId || conversation.relayRoomId === roomId,
+      )?.id;
+    if (!conversationId) {
+      await this.sendDeliveryAck(fromHubId, payload, envelopeId, "error");
+      await this.sendResponse(
+        fromHubId,
+        payload,
+        "Cross-Hub Room is not available",
+        true,
+        relayClient,
+      );
+      return;
+    }
     const message = requiredString(payload.content, "content", "A2A call");
     const fromAgentId = payload.fromAgentId ?? `${fromHubId}:remote`;
     const callStack = Array.isArray(payload.metadata?.callStack)
