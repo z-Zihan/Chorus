@@ -219,6 +219,20 @@ describe("RoomManager", () => {
       expect(manager.listInvitations("hub-a")).toEqual([]);
     });
 
+    it("expires a pending invitation exactly at its deadline", () => {
+      vi.useFakeTimers({ now: 10_000, toFake: ["Date"] });
+      const room = manager.createRoom("Room", "hub-a");
+      const { expiresAt } = manager.inviteToRoom(room.id, "hub-b", "hub-a", 5_000);
+
+      vi.setSystemTime(expiresAt - 1);
+      expect(manager.listInvitations("hub-b")[0]?.status).toBe("pending");
+      vi.setSystemTime(expiresAt);
+      expect(manager.listInvitations("hub-b")[0]).toMatchObject({
+        status: "expired",
+        respondedAt: expiresAt,
+      });
+    });
+
     it("flips expired pending invitations to expired", () => {
       const room = manager.createRoom("Room", "hub-a");
       manager.inviteToRoom(room.id, "hub-b", "hub-a", -1);

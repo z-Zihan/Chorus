@@ -1,5 +1,5 @@
 import type { RoomInfo, RoomInvitation, RoomInvitationStatus, RoomMember } from "@chorus/shared";
-import { and, count, eq, lt } from "drizzle-orm";
+import { and, count, eq, lte } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import type { DatabaseContext } from "./db/index.js";
 import { hubs, roomInvitations, roomMembers, rooms } from "./db/schema.js";
@@ -239,13 +239,14 @@ export class RoomManager {
   }
 
   private expireInvitations(): void {
+    const now = Date.now();
     this.database.db
       .update(roomInvitations)
       .set({
         status: "expired",
-        respondedAt: Date.now(),
+        respondedAt: now,
       })
-      .where(and(eq(roomInvitations.status, "pending"), lt(roomInvitations.expiresAt, Date.now())))
+      .where(and(eq(roomInvitations.status, "pending"), lte(roomInvitations.expiresAt, now)))
       .run();
   }
 
