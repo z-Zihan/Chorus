@@ -34,8 +34,7 @@ export class RoomCasStore {
     newRevision: number,
     newKeyEpoch: number,
   ): RoomCasResult {
-    const current = this.get(roomId);
-    const accepted = this.database.sqlite.transaction(() => {
+    return this.database.sqlite.transaction(() => {
       const row = this.database.db
         .select({ revision: rooms.revision, keyEpoch: rooms.keyEpoch })
         .from(rooms)
@@ -49,7 +48,7 @@ export class RoomCasStore {
         (newKeyEpoch !== latest.keyEpoch && newKeyEpoch !== latest.keyEpoch + 1) ||
         newKeyEpoch < 1
       ) {
-        return false;
+        return { accepted: false, ...latest };
       }
       if (row) {
         this.database.db
@@ -74,10 +73,7 @@ export class RoomCasStore {
           .onConflictDoNothing()
           .run();
       }
-      return true;
+      return { accepted: true, revision: newRevision, keyEpoch: newKeyEpoch };
     })();
-
-    if (!accepted) return { accepted: false, ...current };
-    return { accepted: true, revision: newRevision, keyEpoch: newKeyEpoch };
   }
 }

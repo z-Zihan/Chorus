@@ -1,6 +1,6 @@
 import { and, eq, or } from "drizzle-orm";
 import type { DatabaseContext } from "./db/index.js";
-import { hubAuthVersions, hubBlocks, hubs } from "./db/schema.js";
+import { hubAuthVersions, hubBlocks, hubs, offlineMessages } from "./db/schema.js";
 import type { RelaySocket } from "./socket.js";
 
 export type HubRecord = typeof hubs.$inferSelect;
@@ -127,13 +127,10 @@ export class HubRegistry {
   }
 
   unregister(hubId: string): boolean {
-    const socket = this.sockets.get(hubId);
-    socket?.close(1000, "Hub deregistered");
-    this.sockets.delete(hubId);
-    this.unblockHub(hubId);
-    return this.database.db.transaction((tx) => {
+    const removed = this.database.db.transaction((tx) => {
       const hub = this.get(hubId);
       if (!hub) return false;
+      tx.delete(offlineMessages).where(eq(offlineMessages.toHubId, hubId)).run();
       tx.insert(hubAuthVersions)
         .values({ hubId, authVersion: hub.authVersion })
         .onConflictDoUpdate({
@@ -141,7 +138,12 @@ export class HubRegistry {
           set: { authVersion: hub.authVersion },
         })
         .run();
+      // Both sides of hub_blocks cascade on deletion of the Hub.
       return tx.delete(hubs).where(eq(hubs.hubId, hubId)).run().changes > 0;
     });
+    const socket = this.sockets.get(hubId);
+    this.sockets.delete(hubId);
+    socket?.close(1000, "Hub deregistered");
+    return removed;
   }
 }

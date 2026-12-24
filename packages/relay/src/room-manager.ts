@@ -1,5 +1,5 @@
 import type { RoomInfo, RoomInvitation, RoomInvitationStatus, RoomMember } from "@chorus/shared";
-import { and, count, eq, lt } from "drizzle-orm";
+import { and, count, eq, lte } from "drizzle-orm";
 import { nanoid } from "nanoid";
 import type { DatabaseContext } from "./db/index.js";
 import { hubs, roomInvitations, roomMembers, rooms } from "./db/schema.js";
@@ -161,39 +161,42 @@ export class RoomManager {
     response: Extract<RoomInvitationStatus, "accepted" | "declined">,
   ): RoomInvitation {
     this.expireInvitations();
-    const invitation = this.database.db
-      .select()
-      .from(roomInvitations)
-      .where(
-        and(eq(roomInvitations.roomId, roomId), eq(roomInvitations.inviteeHubId, inviteeHubId)),
-      )
-      .get();
-    if (!invitation) {
-      throw new Error("Pending Room invitation not found");
-    }
-    if (invitation.status === response) {
+    return this.database.sqlite.transaction(() => {
+      const invitation = this.database.db
+        .select()
+        .from(roomInvitations)
+        .where(
+          and(eq(roomInvitations.roomId, roomId), eq(roomInvitations.inviteeHubId, inviteeHubId)),
+        )
+        .get();
+      if (!invitation) {
+        throw new Error("Pending Room invitation not found");
+      }
+      if (invitation.status === response) {
+        if (response === "accepted") this.joinRoom(roomId, inviteeHubId);
+        return this.toInvitation(invitation);
+      }
+      if (invitation.status !== "pending") throw new Error("Pending Room invitation not found");
       if (response === "accepted") this.joinRoom(roomId, inviteeHubId);
-      return this.toInvitation(invitation);
-    }
-    if (invitation.status !== "pending") throw new Error("Pending Room invitation not found");
-    if (response === "accepted") this.joinRoom(roomId, inviteeHubId);
-    this.database.db
-      .update(roomInvitations)
-      .set({
-        status: response,
-        respondedAt: Date.now(),
-      })
-      .where(
-        and(eq(roomInvitations.roomId, roomId), eq(roomInvitations.inviteeHubId, inviteeHubId)),
-      )
-      .run();
-    return this.requireInvitation(roomId, inviteeHubId);
+      this.database.db
+        .update(roomInvitations)
+        .set({
+          status: response,
+          respondedAt: Date.now(),
+        })
+        .where(
+          and(eq(roomInvitations.roomId, roomId), eq(roomInvitations.inviteeHubId, inviteeHubId)),
+        )
+        .run();
+      return this.requireInvitation(roomId, inviteeHubId);
+    })();
   }
 
   revokeInvitation(roomId: string, inviteeHubId: string, requestedByHubId: string): RoomInvitation {
     const room = this.getRoom(roomId);
     if (!room) throw new Error("Room not found");
     if (room.createdBy !== requestedByHubId) throw new Error("Room administrator required");
+    this.expireInvitations();
     const invitation = this.requireInvitation(roomId, inviteeHubId);
     if (invitation.status !== "pending") throw new Error("Only pending invitations can be revoked");
     this.database.db
@@ -239,13 +242,14 @@ export class RoomManager {
   }
 
   private expireInvitations(): void {
+    const now = Date.now();
     this.database.db
       .update(roomInvitations)
       .set({
         status: "expired",
-        respondedAt: Date.now(),
+        respondedAt: now,
       })
-      .where(and(eq(roomInvitations.status, "pending"), lt(roomInvitations.expiresAt, Date.now())))
+      .where(and(eq(roomInvitations.status, "pending"), lte(roomInvitations.expiresAt, now)))
       .run();
   }
 

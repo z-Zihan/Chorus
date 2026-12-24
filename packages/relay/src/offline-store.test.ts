@@ -67,6 +67,40 @@ describe("Relay durable envelope receipts", () => {
     expect(limitedStore.getForHub("hub-big")).toEqual([]);
   });
 
+  it("accepts the exact UTF-8 byte limit and rejects one byte more", () => {
+    const message = { ...envelope, id: "消息" };
+    const limit = Buffer.byteLength(JSON.stringify(message), "utf8");
+    const limited = new OfflineStore(database, DEFAULT_RETENTION_MS, limit);
+
+    limited.store(message, "hub-b");
+    expect(() => limited.store({ ...message, id: "消息1" }, "hub-b")).toThrow(/bytes/);
+    expect(limited.getForHub("hub-b")).toEqual([message]);
+  });
+
+  it("evicts the earliest insertion when messages share a millisecond", () => {
+    vi.useFakeTimers({ now: 1_000, toFake: ["Date"] });
+    try {
+      const capped = new OfflineStore(database, DEFAULT_RETENTION_MS, DEFAULT_MAX_MESSAGE_SIZE, 2);
+      for (const id of ["z", "b", "a"]) capped.store({ ...envelope, id }, "hub-b");
+
+      expect(capped.getForHub("hub-b").map((message) => message.id)).toEqual(["b", "a"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rolls back the new message if trimming the queue fails", () => {
+    const capped = new OfflineStore(database, DEFAULT_RETENTION_MS, DEFAULT_MAX_MESSAGE_SIZE, 1);
+    capped.store(envelope, "hub-b");
+    database.sqlite.exec(`
+      CREATE TEMP TRIGGER fail_trim BEFORE DELETE ON offline_messages
+      BEGIN SELECT RAISE(ABORT, 'trim failed'); END;
+    `);
+
+    expect(() => capped.store({ ...envelope, id: "second" }, "hub-b")).toThrow("trim failed");
+    expect(capped.getForHub("hub-b")).toEqual([envelope]);
+  });
+
   it("trims the oldest messages once a hub exceeds maxMessagesPerHub, independently per hub", () => {
     const cappedStore = new OfflineStore(
       database,

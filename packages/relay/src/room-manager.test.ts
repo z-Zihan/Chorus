@@ -219,6 +219,20 @@ describe("RoomManager", () => {
       expect(manager.listInvitations("hub-a")).toEqual([]);
     });
 
+    it("expires a pending invitation exactly at its deadline", () => {
+      vi.useFakeTimers({ now: 10_000, toFake: ["Date"] });
+      const room = manager.createRoom("Room", "hub-a");
+      const { expiresAt } = manager.inviteToRoom(room.id, "hub-b", "hub-a", 5_000);
+
+      vi.setSystemTime(expiresAt - 1);
+      expect(manager.listInvitations("hub-b")[0]?.status).toBe("pending");
+      vi.setSystemTime(expiresAt);
+      expect(manager.listInvitations("hub-b")[0]).toMatchObject({
+        status: "expired",
+        respondedAt: expiresAt,
+      });
+    });
+
     it("flips expired pending invitations to expired", () => {
       const room = manager.createRoom("Room", "hub-a");
       manager.inviteToRoom(room.id, "hub-b", "hub-a", -1);
@@ -247,6 +261,26 @@ describe("RoomManager", () => {
       expect(invitation.status).toBe("accepted");
       expect(invitation.respondedAt).toEqual(expect.any(Number));
       expect(manager.isMember(room.id, "hub-b")).toBe(true);
+    });
+
+    it("rolls back membership if saving the acceptance fails and allows a retry", () => {
+      const room = manager.createRoom("Room", "hub-a");
+      const pending = manager.inviteToRoom(room.id, "hub-b", "hub-a");
+      database.sqlite.exec(`
+        CREATE TEMP TRIGGER fail_accept BEFORE UPDATE OF status ON room_invitations
+        WHEN NEW.status = 'accepted'
+        BEGIN SELECT RAISE(ABORT, 'accept failed'); END;
+      `);
+
+      expect(() => manager.respondToInvitation(room.id, "hub-b", "accepted")).toThrow(
+        "accept failed",
+      );
+      expect(manager.isMember(room.id, "hub-b")).toBe(false);
+      expect(manager.listInvitations("hub-b")).toEqual([pending]);
+
+      database.sqlite.exec("DROP TRIGGER fail_accept");
+      expect(manager.respondToInvitation(room.id, "hub-b", "accepted").status).toBe("accepted");
+      expect(memberRows(room.id, "hub-b")).toHaveLength(1);
     });
 
     it("does not join the room on decline", () => {
@@ -337,6 +371,18 @@ describe("RoomManager", () => {
       expect(() => manager.respondToInvitation(room.id, "hub-b", "accepted")).toThrow(
         "Pending Room invitation not found",
       );
+    });
+
+    it("preserves expiry when revoke is the first operation after the deadline", () => {
+      vi.useFakeTimers({ now: 10_000, toFake: ["Date"] });
+      const room = manager.createRoom("Room", "hub-a");
+      const { expiresAt } = manager.inviteToRoom(room.id, "hub-b", "hub-a", 5_000);
+      vi.setSystemTime(expiresAt + 1);
+
+      expect(() => manager.revokeInvitation(room.id, "hub-b", "hub-a")).toThrow(
+        "Only pending invitations can be revoked",
+      );
+      expect(manager.listInvitations("hub-b")[0]?.status).toBe("expired");
     });
 
     it("rejects already-responded invitations", () => {
