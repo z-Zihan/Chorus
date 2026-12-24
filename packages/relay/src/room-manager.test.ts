@@ -353,6 +353,18 @@ describe("RoomManager", () => {
       );
     });
 
+    it("preserves expiry when revoke is the first operation after the deadline", () => {
+      vi.useFakeTimers({ now: 10_000, toFake: ["Date"] });
+      const room = manager.createRoom("Room", "hub-a");
+      const { expiresAt } = manager.inviteToRoom(room.id, "hub-b", "hub-a", 5_000);
+      vi.setSystemTime(expiresAt + 1);
+
+      expect(() => manager.revokeInvitation(room.id, "hub-b", "hub-a")).toThrow(
+        "Only pending invitations can be revoked",
+      );
+      expect(manager.listInvitations("hub-b")[0]?.status).toBe("expired");
+    });
+
     it("rejects already-responded invitations", () => {
       const room = manager.createRoom("Room", "hub-a");
       manager.inviteToRoom(room.id, "hub-b", "hub-a");

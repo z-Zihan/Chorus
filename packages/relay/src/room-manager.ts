@@ -194,6 +194,7 @@ export class RoomManager {
     const room = this.getRoom(roomId);
     if (!room) throw new Error("Room not found");
     if (room.createdBy !== requestedByHubId) throw new Error("Room administrator required");
+    this.expireInvitations();
     const invitation = this.requireInvitation(roomId, inviteeHubId);
     if (invitation.status !== "pending") throw new Error("Only pending invitations can be revoked");
     this.database.db
