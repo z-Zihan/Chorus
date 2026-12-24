@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -47,6 +47,26 @@ describe("RoomCasStore", () => {
     const rejected = store.cas("room-1", 1, 1, 2, 1);
     expect(rejected.accepted).toBe(false);
     expect(rejected.revision).toBe(2);
+  });
+
+  it("reports the winning counters when another writer commits just before the CAS transaction", () => {
+    const other = createDatabase(join(directory, "relay.db"));
+    const transaction = database.sqlite.transaction.bind(database.sqlite);
+    const spy = vi.spyOn(database.sqlite, "transaction").mockImplementationOnce((fn) => {
+      const winner = new RoomCasStore(other);
+      expect(winner.cas("room-1", 1, 1, 2, 2).accepted).toBe(true);
+      return transaction(fn);
+    });
+    try {
+      expect(store.cas("room-1", 1, 1, 2, 1)).toEqual({
+        accepted: false,
+        revision: 2,
+        keyEpoch: 2,
+      });
+    } finally {
+      spy.mockRestore();
+      other.sqlite.close();
+    }
   });
 
   it("allows a flat key epoch for membership bumps but rejects epoch jumps beyond +1", () => {
