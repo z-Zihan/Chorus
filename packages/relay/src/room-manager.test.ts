@@ -263,6 +263,26 @@ describe("RoomManager", () => {
       expect(manager.isMember(room.id, "hub-b")).toBe(true);
     });
 
+    it("rolls back membership if saving the acceptance fails and allows a retry", () => {
+      const room = manager.createRoom("Room", "hub-a");
+      const pending = manager.inviteToRoom(room.id, "hub-b", "hub-a");
+      database.sqlite.exec(`
+        CREATE TEMP TRIGGER fail_accept BEFORE UPDATE OF status ON room_invitations
+        WHEN NEW.status = 'accepted'
+        BEGIN SELECT RAISE(ABORT, 'accept failed'); END;
+      `);
+
+      expect(() => manager.respondToInvitation(room.id, "hub-b", "accepted")).toThrow(
+        "accept failed",
+      );
+      expect(manager.isMember(room.id, "hub-b")).toBe(false);
+      expect(manager.listInvitations("hub-b")).toEqual([pending]);
+
+      database.sqlite.exec("DROP TRIGGER fail_accept");
+      expect(manager.respondToInvitation(room.id, "hub-b", "accepted").status).toBe("accepted");
+      expect(memberRows(room.id, "hub-b")).toHaveLength(1);
+    });
+
     it("does not join the room on decline", () => {
       const room = manager.createRoom("Room", "hub-a");
       manager.inviteToRoom(room.id, "hub-b", "hub-a");

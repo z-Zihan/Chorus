@@ -161,33 +161,35 @@ export class RoomManager {
     response: Extract<RoomInvitationStatus, "accepted" | "declined">,
   ): RoomInvitation {
     this.expireInvitations();
-    const invitation = this.database.db
-      .select()
-      .from(roomInvitations)
-      .where(
-        and(eq(roomInvitations.roomId, roomId), eq(roomInvitations.inviteeHubId, inviteeHubId)),
-      )
-      .get();
-    if (!invitation) {
-      throw new Error("Pending Room invitation not found");
-    }
-    if (invitation.status === response) {
+    return this.database.sqlite.transaction(() => {
+      const invitation = this.database.db
+        .select()
+        .from(roomInvitations)
+        .where(
+          and(eq(roomInvitations.roomId, roomId), eq(roomInvitations.inviteeHubId, inviteeHubId)),
+        )
+        .get();
+      if (!invitation) {
+        throw new Error("Pending Room invitation not found");
+      }
+      if (invitation.status === response) {
+        if (response === "accepted") this.joinRoom(roomId, inviteeHubId);
+        return this.toInvitation(invitation);
+      }
+      if (invitation.status !== "pending") throw new Error("Pending Room invitation not found");
       if (response === "accepted") this.joinRoom(roomId, inviteeHubId);
-      return this.toInvitation(invitation);
-    }
-    if (invitation.status !== "pending") throw new Error("Pending Room invitation not found");
-    if (response === "accepted") this.joinRoom(roomId, inviteeHubId);
-    this.database.db
-      .update(roomInvitations)
-      .set({
-        status: response,
-        respondedAt: Date.now(),
-      })
-      .where(
-        and(eq(roomInvitations.roomId, roomId), eq(roomInvitations.inviteeHubId, inviteeHubId)),
-      )
-      .run();
-    return this.requireInvitation(roomId, inviteeHubId);
+      this.database.db
+        .update(roomInvitations)
+        .set({
+          status: response,
+          respondedAt: Date.now(),
+        })
+        .where(
+          and(eq(roomInvitations.roomId, roomId), eq(roomInvitations.inviteeHubId, inviteeHubId)),
+        )
+        .run();
+      return this.requireInvitation(roomId, inviteeHubId);
+    })();
   }
 
   revokeInvitation(roomId: string, inviteeHubId: string, requestedByHubId: string): RoomInvitation {
