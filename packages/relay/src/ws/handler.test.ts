@@ -2,7 +2,7 @@ import { generateKeyPairSync, sign, type KeyObject } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { canonicalize, type RelayServerMessage } from "@chorus/shared";
+import { canonicalize, type HubEnvelope, type RelayServerMessage } from "@chorus/shared";
 import websocket from "@fastify/websocket";
 import Fastify from "fastify";
 import WebSocket from "ws";
@@ -30,6 +30,19 @@ function createIdentity(): TestIdentity {
   return {
     hubId: Buffer.from(jwk.x, "base64url").toString("hex"),
     privateKey: keyPair.privateKey,
+  };
+}
+
+function directEnvelope(from: string, to: string, id: string): HubEnvelope {
+  return {
+    id,
+    from,
+    to,
+    type: "direct",
+    timestamp: 1_000,
+    nonce: "nonce",
+    ciphertext: "ciphertext",
+    signature: "signature",
   };
 }
 
@@ -75,16 +88,7 @@ describe("Relay transport receipt protocol", () => {
     registry.register(recipient.hubId, recipient.hubId, "Recipient");
     const senderSocket = await connect(sender.hubId);
     const recipientSocket = await connect(recipient.hubId);
-    const envelope = {
-      id: "envelope-1",
-      from: sender.hubId,
-      to: recipient.hubId,
-      type: "direct" as const,
-      timestamp: 1_000,
-      nonce: "nonce",
-      ciphertext: "ciphertext",
-      signature: "signature",
-    };
+    const envelope = directEnvelope(sender.hubId, recipient.hubId, "envelope-1");
 
     senderSocket.socket.send(JSON.stringify({ type: "message", envelope }));
     await recipientSocket.next((message) => message.type === "message");
@@ -115,6 +119,51 @@ describe("Relay transport receipt protocol", () => {
       (message) => message.type === "transport_status" && message.status === "delivered",
     );
     expect(offlineStore.getForHub(recipient.hubId)).toEqual([]);
+  });
+
+  it("replays 51 offline messages in ordered batches of 50 and 1 until acknowledged", async () => {
+    const sender = createIdentity();
+    const recipient = createIdentity();
+    registry.register(sender.hubId, sender.hubId, "Sender");
+    registry.register(recipient.hubId, recipient.hubId, "Recipient");
+    const messages = Array.from({ length: 51 }, (_, index) =>
+      directEnvelope(sender.hubId, recipient.hubId, `queued-${index}`),
+    );
+    for (const message of messages) offlineStore.store(message, recipient.hubId);
+
+    const { next } = await connect(recipient.hubId);
+    expect(await next(() => true)).toEqual({
+      type: "offline_messages",
+      envelopes: messages.slice(0, 50),
+    });
+    expect(await next(() => true)).toEqual({
+      type: "offline_messages",
+      envelopes: messages.slice(50),
+    });
+    expect(await next(() => true)).toMatchObject({ type: "presence", hubId: recipient.hubId });
+    expect(offlineStore.getForHub(recipient.hubId)).toEqual(messages);
+  });
+
+  it("reports failed instead of queued when persistence fails and handles the next ping", async () => {
+    const sender = createIdentity();
+    const recipient = createIdentity();
+    registry.register(sender.hubId, sender.hubId, "Sender");
+    registry.register(recipient.hubId, recipient.hubId, "Recipient");
+    const { socket, next } = await connect(sender.hubId);
+    database.sqlite.exec(`
+      CREATE TEMP TRIGGER fail_store BEFORE INSERT ON offline_messages
+      BEGIN SELECT RAISE(ABORT, 'store failed'); END;
+    `);
+    const envelope = directEnvelope(sender.hubId, recipient.hubId, "not-stored");
+    socket.send(JSON.stringify({ type: "message", envelope }));
+
+    expect(await next((message) => message.type === "transport_status")).toMatchObject({
+      messageId: envelope.id,
+      status: "failed",
+    });
+    expect(offlineStore.getForHub(recipient.hubId)).toEqual([]);
+    socket.send(JSON.stringify({ type: "ping" }));
+    await next((message) => message.type === "pong");
   });
 
   it("rejects malformed registration frames without crashing the relay", async () => {
