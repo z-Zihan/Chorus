@@ -252,6 +252,24 @@ describe("HubRegistry", () => {
     expect(store.getForHub("hub-b")).toEqual([envelope]);
   });
 
+  it("keeps the Hub connected and its blocks intact if unregister rolls back", () => {
+    const { registry, database: db } = openRegistry();
+    registry.register("hub-a", "key-a", "Hub A");
+    registry.register("hub-b", "key-b", "Hub B");
+    const socket = fakeSocket();
+    registry.setOnline("hub-a", socket);
+    registry.blockHub("hub-a", "hub-b");
+    db.sqlite.exec(`
+      CREATE TEMP TRIGGER fail_unregister BEFORE DELETE ON hubs
+      BEGIN SELECT RAISE(ABORT, 'delete failed'); END;
+    `);
+
+    expect(() => registry.unregister("hub-a")).toThrow("delete failed");
+    expect(registry.isBlocked("hub-a", "hub-b")).toBe(true);
+    expect(registry.getSocket("hub-a")).toBe(socket);
+    expect(socket.close).not.toHaveBeenCalled();
+  });
+
   it("never reuses an auth version after unregister and re-registration", () => {
     const { registry, database: first, dbPath } = openRegistry();
     registry.register("hub-a", "key-a", "Hub A");
