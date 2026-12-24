@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHubToken, verifyHubToken } from "./auth.js";
 import { createDatabase, type DatabaseContext } from "./db/index.js";
 import { HubRegistry } from "./hub-registry.js";
+import { OfflineStore } from "./offline-store.js";
 import type { RelaySocket } from "./socket.js";
 
 function fakeSocket(): RelaySocket & { close: ReturnType<typeof vi.fn> } {
@@ -224,6 +225,31 @@ describe("HubRegistry", () => {
     expect(registry.isBlocked("hub-b", "hub-a")).toBe(false);
     expect(registry.isBlocked("hub-b", "hub-c")).toBe(true);
     expect(registry.list().map((hub) => hub.hubId)).toEqual(["hub-b", "hub-c"]);
+  });
+
+  it("clears only the unregistered Hub's offline queue, even across re-registration", () => {
+    const { registry, database: db } = openRegistry();
+    registry.register("hub-a", "key-a", "Hub A");
+    registry.register("hub-b", "key-b", "Hub B");
+    const store = new OfflineStore(db);
+    const envelope = {
+      id: "group-message",
+      from: "hub-c",
+      to: "room:one",
+      type: "group" as const,
+      timestamp: 1_000,
+      nonce: "nonce",
+      ciphertext: "ciphertext",
+      signature: "signature",
+    };
+    store.store(envelope, "hub-a");
+    store.store(envelope, "hub-b");
+
+    expect(registry.unregister("hub-a")).toBe(true);
+    registry.register("hub-a", "key-a", "Hub A");
+
+    expect(store.getForHub("hub-a")).toEqual([]);
+    expect(store.getForHub("hub-b")).toEqual([envelope]);
   });
 
   it("never reuses an auth version after unregister and re-registration", () => {

@@ -1,6 +1,6 @@
 import { and, eq, or } from "drizzle-orm";
 import type { DatabaseContext } from "./db/index.js";
-import { hubAuthVersions, hubBlocks, hubs } from "./db/schema.js";
+import { hubAuthVersions, hubBlocks, hubs, offlineMessages } from "./db/schema.js";
 import type { RelaySocket } from "./socket.js";
 
 export type HubRecord = typeof hubs.$inferSelect;
@@ -134,6 +134,7 @@ export class HubRegistry {
     return this.database.db.transaction((tx) => {
       const hub = this.get(hubId);
       if (!hub) return false;
+      tx.delete(offlineMessages).where(eq(offlineMessages.toHubId, hubId)).run();
       tx.insert(hubAuthVersions)
         .values({ hubId, authVersion: hub.authVersion })
         .onConflictDoUpdate({
