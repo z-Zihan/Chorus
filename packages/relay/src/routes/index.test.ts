@@ -11,6 +11,7 @@ import { HubRegistry } from "../hub-registry.js";
 import { MessageRouter } from "../message-router.js";
 import { OfflineStore } from "../offline-store.js";
 import { RoomManager } from "../room-manager.js";
+import { OPEN_SOCKET_STATE, type RelaySocket } from "../socket.js";
 import { registerRoutes } from "./index.js";
 
 const JWT_SECRET = "relay-route-test-secret";
@@ -51,6 +52,19 @@ describe("Relay HTTP authorization and Room invitations", () => {
   const authorization = (hubId: string) => ({
     authorization: `Bearer ${createHubToken(hubId, JWT_SECRET)}`,
   });
+
+  function attachSocket(hubId: string, readyState = OPEN_SOCKET_STATE) {
+    const socket: RelaySocket = {
+      readyState,
+      send: vi.fn(),
+      ping: vi.fn(),
+      close: vi.fn(),
+      terminate: vi.fn(),
+      on: vi.fn().mockReturnThis(),
+    };
+    registry.setOnline(hubId, socket);
+    return socket;
+  }
 
   function registrationIdentity() {
     const keyPair = generateKeyPairSync("ed25519");
@@ -411,7 +425,26 @@ describe("Relay HTTP authorization and Room invitations", () => {
     }
   });
 
+  it("broadcasts offline once when an online Hub unregisters", async () => {
+    const observer = attachSocket("hub-b");
+    const departing = attachSocket("hub-a");
+    const response = await app.inject({
+      method: "DELETE",
+      url: "/api/hubs/hub-a",
+      headers: authorization("hub-a"),
+    });
+    expect(response.statusCode).toBe(204);
+    expect(departing.close).toHaveBeenCalledOnce();
+    expect(observer.send).toHaveBeenCalledOnce();
+    expect(JSON.parse(vi.mocked(observer.send).mock.calls[0]?.[0] ?? "null")).toMatchObject({
+      type: "presence",
+      hubId: "hub-a",
+      status: "offline",
+    });
+  });
+
   it("lets a Hub unregister itself", async () => {
+    const observer = attachSocket("hub-b");
     const response = await app.inject({
       method: "DELETE",
       url: "/api/hubs/hub-a",
@@ -421,6 +454,7 @@ describe("Relay HTTP authorization and Room invitations", () => {
     expect(response.body).toBe("");
     expect(registry.get("hub-a")).toBeNull();
     expect(registry.get("hub-b")).not.toBeNull();
+    expect(observer.send).not.toHaveBeenCalled();
   });
 
   it("forbids unregistering another Hub and requires authentication", async () => {

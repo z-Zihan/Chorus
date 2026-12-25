@@ -70,7 +70,7 @@ function presenceMessage(
   };
 }
 
-function broadcastPresence(
+export function broadcastPresence(
   registry: HubRegistry,
   hubId: string,
   status: "online" | "offline",

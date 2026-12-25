@@ -8,6 +8,7 @@ import {
 import type { HubRegistry } from "../hub-registry.js";
 import type { RoomManager } from "../room-manager.js";
 import { sendJson } from "../socket.js";
+import { broadcastPresence } from "../ws/handler.js";
 
 interface RouteDependencies {
   registry: HubRegistry;
@@ -149,9 +150,11 @@ export function registerRoutes(app: FastifyInstance, dependencies: RouteDependen
     if (callerHubId !== request.params.id) {
       return reply.code(403).send({ error: "A Hub can only unregister itself" });
     }
-    return registry.unregister(request.params.id)
-      ? reply.code(204).send()
-      : reply.code(404).send({ error: "Hub not found" });
+    const wasOnline = registry.getSocket(callerHubId) !== null;
+    if (!registry.unregister(callerHubId)) return reply.code(404).send({ error: "Hub not found" });
+    // Unregister detaches the socket before its close listener can announce the departure.
+    if (wasOnline) broadcastPresence(registry, callerHubId, "offline");
+    return reply.code(204).send();
   });
 
   app.post("/api/rooms", (request, reply) => {
