@@ -68,7 +68,8 @@ function requireAuthenticatedHub(
   jwtSecret: string,
 ): string | undefined {
   const authorization = request.headers.authorization;
-  const token = authorization?.startsWith("Bearer ") ? authorization.slice(7).trim() : "";
+  const token =
+    authorization?.slice(0, 7).toLowerCase() === "bearer " ? authorization.slice(7).trim() : "";
   const claims = token ? authenticatedHubClaims(token, jwtSecret) : null;
   const hub = claims ? registry.get(claims.sub) : null;
   if (!claims || !hub || claims.ver !== hub.authVersion) {

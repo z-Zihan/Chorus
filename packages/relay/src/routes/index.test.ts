@@ -199,6 +199,16 @@ describe("Relay HTTP authorization and Room invitations", () => {
     expect(response?.headers["retry-after"]).toBe("60");
   });
 
+  it("matches the Bearer scheme case-insensitively without changing the token", async () => {
+    const token = createHubToken("hub-a", JWT_SECRET);
+    const lookup = (authorization: string) =>
+      app.inject({ method: "GET", url: "/api/hubs/hub-a", headers: { authorization } });
+    expect((await lookup(`bearer ${token}`)).statusCode).toBe(200);
+    expect((await lookup(`BEARER ${token}`)).statusCode).toBe(200);
+    expect((await lookup(`Bearer ${token.toLowerCase()}`)).statusCode).toBe(401);
+    expect((await lookup(`Basic ${token}`)).statusCode).toBe(401);
+  });
+
   it("requires a valid Hub token and derives the creator from it", async () => {
     expect(
       (await app.inject({ method: "POST", url: "/api/rooms", payload: { name: "Room" } }))
