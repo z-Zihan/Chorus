@@ -65,7 +65,7 @@ async function main(): Promise<void> {
     .map((origin) => origin.trim())
     .filter(Boolean);
 
-  if (!process.env.RELAY_JWT_SECRET && (host === "127.0.0.1" || host === "localhost")) {
+  if (!process.env.RELAY_JWT_SECRET?.trim()) {
     logger.warn("RELAY_JWT_SECRET is unset; using the development-only default");
   }
 

@@ -59,6 +59,17 @@ describe("Relay lifecycle", () => {
     return cleanup;
   }
 
+  it.each([
+    ["127.0.0.1", "   "],
+    ["::1", undefined],
+    ["127.0.0.2", undefined],
+  ])("warns when %s falls back to the development secret", async (host, secret) => {
+    vi.stubEnv("RELAY_HOST", host);
+    vi.stubEnv("RELAY_JWT_SECRET", secret);
+    await start();
+    expect(log.warn).toHaveBeenCalledWith(expect.stringContaining("development-only default"));
+  });
+
   it("retries a failed WAL checkpoint at the next five-minute interval", async () => {
     await start();
     const error = new Error("database is busy");
@@ -89,6 +100,7 @@ describe("Relay lifecycle", () => {
 
   it("cleans before listening and stops both timers before closing SQLite once", async () => {
     const cleanup = await start();
+    expect(log.warn).not.toHaveBeenCalled();
     expect(cleanup).toHaveBeenCalledBefore(app.listen);
     signals.emit("SIGTERM");
     signals.emit("SIGINT");
