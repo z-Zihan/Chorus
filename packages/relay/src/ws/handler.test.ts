@@ -216,6 +216,20 @@ describe("Relay transport receipt protocol", () => {
     expect(roomManager.isMember(room.id, "member")).toBe(false);
   });
 
+  it("ignores buffered messages once the socket starts closing", async () => {
+    registry.register("sender", "sender", "Sender");
+    registry.register("recipient", "recipient", "Recipient");
+    await connect("sender");
+    const socket = registry.getSocket("sender");
+    if (!(socket instanceof WebSocket)) throw new Error("Missing registered socket");
+    socket.close(1000, "Connection replaced");
+    expect(socket.readyState).toBe(WebSocket.CLOSING);
+    // Deliver an already-buffered frame synchronously, before the close event.
+    const envelope = directEnvelope("sender", "recipient", "late");
+    socket.emit("message", Buffer.from(JSON.stringify({ type: "message", envelope })));
+    expect(offlineStore.getForHub("recipient")).toEqual([]);
+  });
+
   it("reports failed instead of queued when persistence fails and handles the next ping", async () => {
     const sender = createIdentity();
     const recipient = createIdentity();

@@ -14,7 +14,7 @@ import type { OfflineStore } from "../offline-store.js";
 import type { RoomCasStore } from "../room-cas.js";
 import type { RoomManager } from "../room-manager.js";
 import type { RelaySocket } from "../socket.js";
-import { sendJson } from "../socket.js";
+import { OPEN_SOCKET_STATE, sendJson } from "../socket.js";
 
 interface WebSocketDependencies {
   registry: HubRegistry;
@@ -179,6 +179,7 @@ export function registerWebSocket(app: FastifyInstance, dependencies: WebSocketD
     });
 
     socket.on("message", (data) => {
+      if (socket.readyState !== OPEN_SOCKET_STATE) return;
       const message = parseMessage(data);
       if (!message) {
         socket.close(1003, "Invalid message");
