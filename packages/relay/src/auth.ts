@@ -193,6 +193,14 @@ function verifyRegistrationSignature(
 
 export function verifyTransportReceipt(receipt: TransportReceipt, publicKey: string): boolean {
   try {
+    if (
+      typeof receipt.messageId !== "string" ||
+      !receipt.messageId.trim() ||
+      receipt.status !== "persisted" ||
+      !Number.isFinite(receipt.timestamp) ||
+      typeof receipt.signature !== "string"
+    )
+      return false;
     if (!/^[0-9a-f]{64}$/iu.test(publicKey) || receipt.recipientHubId !== publicKey) return false;
     const key = createPublicKey({
       key: {

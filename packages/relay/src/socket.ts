@@ -13,6 +13,12 @@ export const OPEN_SOCKET_STATE = 1;
 
 export function sendJson(socket: RelaySocket, value: unknown): boolean {
   if (socket.readyState !== OPEN_SOCKET_STATE) return false;
-  socket.send(JSON.stringify(value));
-  return true;
+  const data = JSON.stringify(value);
+  try {
+    socket.send(data);
+    return true;
+  } catch {
+    // A failed live write has the same delivery semantics as a closed socket.
+    return false;
+  }
 }

@@ -7,7 +7,8 @@ import {
 } from "../auth.js";
 import type { HubRegistry } from "../hub-registry.js";
 import type { RoomManager } from "../room-manager.js";
-import { sendJson } from "../socket.js";
+import { OPEN_SOCKET_STATE, sendJson } from "../socket.js";
+import { broadcastPresence, broadcastRoomEvent } from "../ws/handler.js";
 
 interface RouteDependencies {
   registry: HubRegistry;
@@ -67,7 +68,8 @@ function requireAuthenticatedHub(
   jwtSecret: string,
 ): string | undefined {
   const authorization = request.headers.authorization;
-  const token = authorization?.startsWith("Bearer ") ? authorization.slice(7).trim() : "";
+  const token =
+    authorization?.slice(0, 7).toLowerCase() === "bearer " ? authorization.slice(7).trim() : "";
   const claims = token ? authenticatedHubClaims(token, jwtSecret) : null;
   const hub = claims ? registry.get(claims.sub) : null;
   if (!claims || !hub || claims.ver !== hub.authVersion) {
@@ -137,7 +139,7 @@ export function registerRoutes(app: FastifyInstance, dependencies: RouteDependen
     const discovered = body.hubIds.map((hubId) => {
       const hub = registry.get(hubId as string);
       return hub
-        ? { ...hub, online: registry.getSocket(hub.hubId) !== null }
+        ? { ...hub, online: registry.getSocket(hub.hubId)?.readyState === OPEN_SOCKET_STATE }
         : { hubId, online: false };
     });
     return reply.send({ hubs: discovered });
@@ -149,9 +151,11 @@ export function registerRoutes(app: FastifyInstance, dependencies: RouteDependen
     if (callerHubId !== request.params.id) {
       return reply.code(403).send({ error: "A Hub can only unregister itself" });
     }
-    return registry.unregister(request.params.id)
-      ? reply.code(204).send()
-      : reply.code(404).send({ error: "Hub not found" });
+    const wasOnline = registry.getSocket(callerHubId) !== null;
+    if (!registry.unregister(callerHubId)) return reply.code(404).send({ error: "Hub not found" });
+    // Unregister detaches the socket before its close listener can announce the departure.
+    if (wasOnline) broadcastPresence(registry, callerHubId, "offline");
+    return reply.code(204).send();
   });
 
   app.post("/api/rooms", (request, reply) => {
@@ -227,7 +231,9 @@ export function registerRoutes(app: FastifyInstance, dependencies: RouteDependen
       return reply.code(403).send({ error: "Room membership required" });
     }
     roomManager.leaveRoom(request.params.id, callerHubId);
-    return reply.send({ members: roomManager.getMembers(request.params.id) });
+    const members = roomManager.getMembers(request.params.id);
+    broadcastRoomEvent(registry, members, request.params.id, "leave", callerHubId);
+    return reply.send({ members });
   });
 
   app.post<{ Params: { id: string } }>("/api/rooms/:id/invite", (request, reply) => {

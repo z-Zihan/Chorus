@@ -9,9 +9,20 @@ export function createDatabase(dbPath: string) {
   mkdirSync(dirname(resolvedPath), { recursive: true });
 
   const sqlite = new Database(resolvedPath);
-  sqlite.pragma("journal_mode = WAL");
-  sqlite.pragma("synchronous = FULL");
-  sqlite.pragma("foreign_keys = ON");
+  try {
+    sqlite.pragma("journal_mode = WAL");
+    sqlite.pragma("synchronous = FULL");
+    sqlite.pragma("foreign_keys = ON");
+    sqlite.transaction(initializeSchema)(sqlite);
+    const db = drizzle(sqlite, { schema });
+    return { sqlite, db };
+  } catch (error) {
+    sqlite.close();
+    throw error;
+  }
+}
+
+function initializeSchema(sqlite: Database.Database): void {
   sqlite.exec(`
     CREATE TABLE IF NOT EXISTS hubs (
       hub_id TEXT PRIMARY KEY,
@@ -93,9 +104,6 @@ export function createDatabase(dbPath: string) {
   if (!roomColumns.some(({ name }) => name === "key_epoch")) {
     sqlite.exec("ALTER TABLE rooms ADD COLUMN key_epoch INTEGER NOT NULL DEFAULT 1");
   }
-
-  const db = drizzle(sqlite, { schema });
-  return { sqlite, db };
 }
 
 export type DatabaseContext = ReturnType<typeof createDatabase>;

@@ -11,6 +11,7 @@ import { HubRegistry } from "../hub-registry.js";
 import { MessageRouter } from "../message-router.js";
 import { OfflineStore } from "../offline-store.js";
 import { RoomManager } from "../room-manager.js";
+import { OPEN_SOCKET_STATE, type RelaySocket } from "../socket.js";
 import { registerRoutes } from "./index.js";
 
 const JWT_SECRET = "relay-route-test-secret";
@@ -43,6 +44,7 @@ describe("Relay HTTP authorization and Room invitations", () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     await app.close();
     database.sqlite.close();
     rmSync(directory, { recursive: true, force: true });
@@ -51,6 +53,19 @@ describe("Relay HTTP authorization and Room invitations", () => {
   const authorization = (hubId: string) => ({
     authorization: `Bearer ${createHubToken(hubId, JWT_SECRET)}`,
   });
+
+  function attachSocket(hubId: string, readyState = OPEN_SOCKET_STATE) {
+    const socket: RelaySocket = {
+      readyState,
+      send: vi.fn(),
+      ping: vi.fn(),
+      close: vi.fn(),
+      terminate: vi.fn(),
+      on: vi.fn().mockReturnThis(),
+    };
+    registry.setOnline(hubId, socket);
+    return socket;
+  }
 
   function registrationIdentity() {
     const keyPair = generateKeyPairSync("ed25519");
@@ -185,6 +200,90 @@ describe("Relay HTTP authorization and Room invitations", () => {
     expect(response?.headers["retry-after"]).toBe("60");
   });
 
+  it("limits challenges independently by Hub and IP until the minute boundary", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 1_000 });
+    const first = registrationIdentity().hubId;
+    const second = registrationIdentity().hubId;
+    const challenge = (hubId: string, remoteAddress: string) =>
+      app.inject({
+        method: "POST",
+        url: "/api/hubs/challenge",
+        remoteAddress,
+        payload: { hubId, publicKey: hubId, displayName: "Hub" },
+      });
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      expect((await challenge(first, "192.0.2.1")).statusCode).toBe(200);
+    }
+    vi.setSystemTime(60_999);
+    expect((await challenge(first, "192.0.2.2")).statusCode).toBe(429);
+    expect((await challenge(second, "192.0.2.1")).statusCode).toBe(429);
+    expect((await challenge(second, "192.0.2.2")).statusCode).toBe(200);
+    vi.setSystemTime(61_000);
+    expect((await challenge(first, "192.0.2.1")).statusCode).toBe(200);
+  });
+
+  it("counts failed registration attempts per IP separately from challenges", async () => {
+    const register = (remoteAddress: string) =>
+      app.inject({
+        method: "POST",
+        url: "/api/hubs/register",
+        remoteAddress,
+        payload: { challengeId: "unknown", signature: "invalid" },
+      });
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      expect((await register("192.0.2.1")).statusCode).toBe(401);
+    }
+    const limited = await register("192.0.2.1");
+    expect(limited.statusCode).toBe(429);
+    expect(limited.headers["retry-after"]).toBe("60");
+    expect((await register("192.0.2.2")).statusCode).toBe(401);
+    const hubId = registrationIdentity().hubId;
+    const challenge = await app.inject({
+      method: "POST",
+      url: "/api/hubs/challenge",
+      remoteAddress: "192.0.2.1",
+      payload: { hubId, publicKey: hubId, displayName: "Hub" },
+    });
+    expect(challenge.statusCode).toBe(200);
+  });
+
+  it("allows renewal at capacity while refusing a new Hub", async () => {
+    const existing = registrationIdentity();
+    const newcomer = registrationIdentity();
+    registry.register(existing.hubId, existing.hubId, "Existing");
+    for (let i = 0; i < 6; i += 1) registry.register(`hub-${i}`, "key", "Hub");
+    const register = async (identity: ReturnType<typeof registrationIdentity>) => {
+      const { hubId } = identity;
+      const challenge = (
+        await app.inject({
+          method: "POST",
+          url: "/api/hubs/challenge",
+          payload: { hubId, publicKey: hubId, displayName: "Hub" },
+        })
+      ).json();
+      return app.inject({
+        method: "POST",
+        url: "/api/hubs/register",
+        payload: { challengeId: challenge.challengeId, signature: identity.sign(challenge) },
+      });
+    };
+    expect((await register(newcomer)).statusCode).toBe(503);
+    expect(registry.get(newcomer.hubId)).toBeNull();
+    expect((await register(existing)).statusCode).toBe(201);
+    expect(registry.get(existing.hubId)?.authVersion).toBe(2);
+    expect(registry.list()).toHaveLength(10);
+  });
+
+  it("matches the Bearer scheme case-insensitively without changing the token", async () => {
+    const token = createHubToken("hub-a", JWT_SECRET);
+    const lookup = (authorization: string) =>
+      app.inject({ method: "GET", url: "/api/hubs/hub-a", headers: { authorization } });
+    expect((await lookup(`bearer ${token}`)).statusCode).toBe(200);
+    expect((await lookup(`BEARER ${token}`)).statusCode).toBe(200);
+    expect((await lookup(`Bearer ${token.toLowerCase()}`)).statusCode).toBe(401);
+    expect((await lookup(`Basic ${token}`)).statusCode).toBe(401);
+  });
+
   it("requires a valid Hub token and derives the creator from it", async () => {
     expect(
       (await app.inject({ method: "POST", url: "/api/rooms", payload: { name: "Room" } }))
@@ -257,6 +356,26 @@ describe("Relay HTTP authorization and Room invitations", () => {
         })
       ).statusCode,
     ).toBe(400);
+  });
+
+  it("keeps a persisted invitation successful when the live notification fails", async () => {
+    const room = (await createRoom()).json() as { id: string };
+    const invited = attachSocket("hub-b");
+    vi.mocked(invited.send).mockImplementationOnce(() => {
+      throw new Error("Socket write failed");
+    });
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/rooms/${room.id}/invite`,
+      headers: authorization("hub-a"),
+      payload: { hubId: "hub-b" },
+    });
+
+    expect(invited.send).toHaveBeenCalledOnce();
+    expect(roomManager.listInvitations("hub-b")).toEqual([
+      expect.objectContaining({ roomId: room.id, status: "pending" }),
+    ]);
+    expect(response.statusCode).toBe(201);
   });
 
   it("supports decline without granting membership", async () => {
@@ -390,6 +509,23 @@ describe("Relay HTTP authorization and Room invitations", () => {
     expect(body.hubs[1]).toEqual({ hubId: "hub-missing", online: false });
   });
 
+  it("reports only open sockets as online during discovery", async () => {
+    attachSocket("hub-b");
+    attachSocket("hub-c", 2); // CLOSING, before the close listener removes it.
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/hubs/discover",
+      headers: authorization("hub-a"),
+      payload: { hubIds: ["hub-b", "hub-c"] },
+    });
+    expect(response.json()).toMatchObject({
+      hubs: [
+        { hubId: "hub-b", online: true },
+        { hubId: "hub-c", online: false },
+      ],
+    });
+  });
+
   it("rejects unauthenticated discovery and malformed hubIds", async () => {
     const unauthenticated = await app.inject({
       method: "POST",
@@ -411,7 +547,26 @@ describe("Relay HTTP authorization and Room invitations", () => {
     }
   });
 
+  it("broadcasts offline once when an online Hub unregisters", async () => {
+    const observer = attachSocket("hub-b");
+    const departing = attachSocket("hub-a");
+    const response = await app.inject({
+      method: "DELETE",
+      url: "/api/hubs/hub-a",
+      headers: authorization("hub-a"),
+    });
+    expect(response.statusCode).toBe(204);
+    expect(departing.close).toHaveBeenCalledOnce();
+    expect(observer.send).toHaveBeenCalledOnce();
+    expect(JSON.parse(vi.mocked(observer.send).mock.calls[0]?.[0] ?? "null")).toMatchObject({
+      type: "presence",
+      hubId: "hub-a",
+      status: "offline",
+    });
+  });
+
   it("lets a Hub unregister itself", async () => {
+    const observer = attachSocket("hub-b");
     const response = await app.inject({
       method: "DELETE",
       url: "/api/hubs/hub-a",
@@ -421,6 +576,7 @@ describe("Relay HTTP authorization and Room invitations", () => {
     expect(response.body).toBe("");
     expect(registry.get("hub-a")).toBeNull();
     expect(registry.get("hub-b")).not.toBeNull();
+    expect(observer.send).not.toHaveBeenCalled();
   });
 
   it("forbids unregistering another Hub and requires authentication", async () => {
@@ -472,6 +628,7 @@ describe("Relay HTTP authorization and Room invitations", () => {
   });
 
   it("lets a member leave a Room and returns the remaining members", async () => {
+    const remaining = attachSocket("hub-a");
     const room = (await createRoom()).json() as { id: string };
     roomManager.inviteToRoom(room.id, "hub-b", "hub-a");
     roomManager.respondToInvitation(room.id, "hub-b", "accepted");
@@ -486,6 +643,13 @@ describe("Relay HTTP authorization and Room invitations", () => {
     expect(body.members.map((member) => member.hubId)).toEqual(["hub-a"]);
     expect(body.members[0]).toMatchObject({ hubId: "hub-a", displayName: "HUB-A" });
     expect(roomManager.isMember(room.id, "hub-b")).toBe(false);
+    expect(remaining.send).toHaveBeenCalledOnce();
+    expect(JSON.parse(vi.mocked(remaining.send).mock.calls[0]?.[0] ?? "null")).toEqual({
+      type: "room:event",
+      roomId: room.id,
+      event: "leave",
+      hubId: "hub-b",
+    });
   });
 
   it("rejects leaving a Room for non-members, missing Rooms, and unauthenticated callers", async () => {

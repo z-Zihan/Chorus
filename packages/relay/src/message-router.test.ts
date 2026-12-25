@@ -191,6 +191,21 @@ describe("MessageRouter", () => {
       expect(offlineStore.getEnvelope(message.id, "hub-c")).toBeDefined();
     });
 
+    it("continues room delivery when one socket throws during send", () => {
+      const roomId = createRoom(["hub-b", "hub-c"]);
+      const broken = createSocket();
+      broken.send = () => {
+        throw new Error("Socket write failed");
+      };
+      const healthy = createSocket();
+      registry.setOnline("hub-b", broken);
+      registry.setOnline("hub-c", healthy);
+
+      expect(route(envelope({ to: `room:${roomId}`, type: "group" }))).toBe("delivered");
+      expect(healthy.sent).toHaveLength(1);
+      expect(offlineStore.getForHub("hub-b")).toHaveLength(1);
+    });
+
     it("skips blocked members while delivering to the rest", () => {
       const roomId = createRoom(["hub-b", "hub-c"]);
       const socketB = createSocket();
