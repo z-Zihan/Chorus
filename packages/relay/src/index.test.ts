@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import { setImmediate } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { OfflineStore } from "./offline-store.js";
 
 const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), fatal: vi.fn() };
 const app = {
@@ -58,6 +59,24 @@ describe("Relay lifecycle", () => {
     expect(app.listen).toHaveBeenCalledOnce();
     return cleanup;
   }
+
+  it.each([
+    ["60s", "2", 2 * 86_400_000],
+    ["1.5", "2", 2 * 86_400_000],
+    ["9007199254740993", "2", 2 * 86_400_000],
+    [" 1500 ", "2", 1_500],
+    ["0", "3days", 7 * 86_400_000],
+    ["", "999999999", 7 * 86_400_000],
+  ] as const)(
+    "resolves retention with RETENTION_MS=%s and TTL_DAYS=%s",
+    async (ms, days, expected) => {
+      vi.stubEnv("RELAY_OFFLINE_RETENTION_MS", ms);
+      vi.stubEnv("RELAY_OFFLINE_TTL_DAYS", days);
+      const cleanup = await start();
+      const store = cleanup.mock.contexts[0] as OfflineStore;
+      expect(store.retentionMs).toBe(expected);
+    },
+  );
 
   it.each([
     ["127.0.0.1", "   "],

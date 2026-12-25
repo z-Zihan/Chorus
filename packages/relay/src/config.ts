@@ -1,5 +1,12 @@
 const DEVELOPMENT_JWT_SECRET = "chorus-relay-development-secret";
 
+export function positiveInteger(value: string | undefined, fallback: number): number {
+  const text = value?.trim();
+  if (!text || !/^\+?\d+$/u.test(text)) return fallback;
+  const parsed = Number(text);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 export interface RelaySecurityConfig {
   host: string;
   jwtSecret: string;

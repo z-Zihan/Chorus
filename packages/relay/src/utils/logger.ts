@@ -3,6 +3,7 @@ import { dirname, resolve } from "node:path";
 import { Writable } from "node:stream";
 import { sanitizeLogValue, type LogEntry, type LogLevel } from "@chorus/shared";
 import pino from "pino";
+import { positiveInteger } from "../config.js";
 
 const LOG_FILE = resolve(process.env.RELAY_LOG_FILE?.trim() || "data/logs/relay.log");
 const MAX_FILE_BYTES = positiveInteger(process.env.RELAY_LOG_MAX_BYTES, 5 * 1024 * 1024);
@@ -18,11 +19,6 @@ const levels: Record<number, LogLevel> = {
   50: "error",
   60: "fatal",
 };
-
-function positiveInteger(value: string | undefined, fallback: number): number {
-  const parsed = Number.parseInt(value ?? "", 10);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
-}
 
 function normalize(record: Record<string, unknown>): LogEntry {
   const data = { ...record };

@@ -15,14 +15,9 @@ import { DEFAULT_MAX_MEMBERS_PER_ROOM, DEFAULT_MAX_ROOMS_PER_HUB } from "./room-
 import { RoomCasStore } from "./room-cas.js";
 import { logger } from "./utils/logger.js";
 import { registerWebSocket } from "./ws/handler.js";
-import { resolveRelaySecurityConfig } from "./config.js";
+import { positiveInteger, resolveRelaySecurityConfig } from "./config.js";
 import { DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_MESSAGES_PER_HUB } from "./offline-store.js";
 import { DEFAULT_TOKEN_TTL_SECONDS } from "./auth.js";
-
-function positiveInteger(value: string | undefined, fallback: number): number {
-  const parsed = Number.parseInt(value ?? "", 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
-}
 
 async function main(): Promise<void> {
   const port = positiveInteger(process.env.RELAY_PORT, 3211);
@@ -31,7 +26,11 @@ async function main(): Promise<void> {
     process.env.RELAY_OFFLINE_TTL_DAYS,
     DEFAULT_OFFLINE_RETENTION_MS / MS_PER_DAY,
   );
-  const retentionMs = positiveInteger(process.env.RELAY_OFFLINE_RETENTION_MS, ttlDays * MS_PER_DAY);
+  const ttlMs = ttlDays * MS_PER_DAY;
+  const retentionMs = positiveInteger(
+    process.env.RELAY_OFFLINE_RETENTION_MS,
+    Number.isSafeInteger(ttlMs) ? ttlMs : DEFAULT_OFFLINE_RETENTION_MS,
+  );
   const maxMessageSize = positiveInteger(
     process.env.RELAY_MAX_MESSAGE_SIZE,
     DEFAULT_MAX_MESSAGE_SIZE,
