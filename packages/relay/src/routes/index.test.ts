@@ -273,6 +273,26 @@ describe("Relay HTTP authorization and Room invitations", () => {
     ).toBe(400);
   });
 
+  it("keeps a persisted invitation successful when the live notification fails", async () => {
+    const room = (await createRoom()).json() as { id: string };
+    const invited = attachSocket("hub-b");
+    vi.mocked(invited.send).mockImplementationOnce(() => {
+      throw new Error("Socket write failed");
+    });
+    const response = await app.inject({
+      method: "POST",
+      url: `/api/rooms/${room.id}/invite`,
+      headers: authorization("hub-a"),
+      payload: { hubId: "hub-b" },
+    });
+
+    expect(invited.send).toHaveBeenCalledOnce();
+    expect(roomManager.listInvitations("hub-b")).toEqual([
+      expect.objectContaining({ roomId: room.id, status: "pending" }),
+    ]);
+    expect(response.statusCode).toBe(201);
+  });
+
   it("supports decline without granting membership", async () => {
     const room = (await createRoom()).json() as { id: string };
     await app.inject({
