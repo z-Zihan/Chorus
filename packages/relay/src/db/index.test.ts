@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDatabase, type DatabaseContext } from "./index.js";
 
 describe("Relay database startup migrations", () => {
@@ -14,6 +14,24 @@ describe("Relay database startup migrations", () => {
     if (directory) rmSync(directory, { recursive: true, force: true });
     database = undefined;
     directory = undefined;
+  });
+
+  it("closes the SQLite connection when schema initialization fails", () => {
+    directory = mkdtempSync(join(tmpdir(), "chorus-relay-migration-"));
+    const dbPath = join(directory, "relay.db");
+    const legacy = new Database(dbPath);
+    legacy.exec("CREATE TABLE offline_messages (id TEXT PRIMARY KEY)");
+    legacy.close();
+
+    const exec = vi.spyOn(Database.prototype, "exec");
+    const connections = exec.mock.contexts as Database.Database[];
+    try {
+      expect(() => createDatabase(dbPath)).toThrow("no such column: to_hub_id");
+      expect(connections[0]?.open).toBe(false);
+    } finally {
+      connections[0]?.close();
+      exec.mockRestore();
+    }
   });
 
   it("adds Room invitations to an existing database without losing data", () => {
