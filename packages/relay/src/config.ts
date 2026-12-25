@@ -8,7 +8,8 @@ export interface RelaySecurityConfig {
 export function resolveRelaySecurityConfig(
   env: NodeJS.ProcessEnv = process.env,
 ): RelaySecurityConfig {
-  const host = env.RELAY_HOST?.trim() || "127.0.0.1";
+  const configuredHost = env.RELAY_HOST?.trim() || "127.0.0.1";
+  const host = configuredHost === "[::1]" ? "::1" : configuredHost;
   const configuredSecret = env.RELAY_JWT_SECRET?.trim();
   const jwtSecret = configuredSecret || DEVELOPMENT_JWT_SECRET;
   if (!isLoopback(host) && (!configuredSecret || configuredSecret.length < 32)) {
@@ -23,9 +24,6 @@ export function resolveRelaySecurityConfig(
 function isLoopback(host: string): boolean {
   const normalized = host.toLowerCase();
   return (
-    normalized === "localhost" ||
-    normalized === "::1" ||
-    normalized === "[::1]" ||
-    /^127(?:\.\d{1,3}){3}$/u.test(normalized)
+    normalized === "localhost" || normalized === "::1" || /^127(?:\.\d{1,3}){3}$/u.test(normalized)
   );
 }
