@@ -10,7 +10,10 @@ export function createDatabase(dbPath: string) {
 
   const sqlite = new Database(resolvedPath);
   try {
-    initializeSchema(sqlite);
+    sqlite.pragma("journal_mode = WAL");
+    sqlite.pragma("synchronous = FULL");
+    sqlite.pragma("foreign_keys = ON");
+    sqlite.transaction(initializeSchema)(sqlite);
     const db = drizzle(sqlite, { schema });
     return { sqlite, db };
   } catch (error) {
@@ -20,9 +23,6 @@ export function createDatabase(dbPath: string) {
 }
 
 function initializeSchema(sqlite: Database.Database): void {
-  sqlite.pragma("journal_mode = WAL");
-  sqlite.pragma("synchronous = FULL");
-  sqlite.pragma("foreign_keys = ON");
   sqlite.exec(`
     CREATE TABLE IF NOT EXISTS hubs (
       hub_id TEXT PRIMARY KEY,

@@ -16,13 +16,17 @@ describe("Relay database startup migrations", () => {
     directory = undefined;
   });
 
-  it("closes the SQLite connection when schema initialization fails", () => {
+  function createIncompatibleDatabase() {
     directory = mkdtempSync(join(tmpdir(), "chorus-relay-migration-"));
     const dbPath = join(directory, "relay.db");
     const legacy = new Database(dbPath);
     legacy.exec("CREATE TABLE offline_messages (id TEXT PRIMARY KEY)");
     legacy.close();
+    return dbPath;
+  }
 
+  it("closes the SQLite connection when schema initialization fails", () => {
+    const dbPath = createIncompatibleDatabase();
     const exec = vi.spyOn(Database.prototype, "exec");
     const connections = exec.mock.contexts as Database.Database[];
     try {
@@ -31,6 +35,20 @@ describe("Relay database startup migrations", () => {
     } finally {
       connections[0]?.close();
       exec.mockRestore();
+    }
+  });
+
+  it("rolls back earlier schema changes if a later migration fails", () => {
+    const dbPath = createIncompatibleDatabase();
+
+    expect(() => createDatabase(dbPath)).toThrow("no such column: to_hub_id");
+    const reopened = new Database(dbPath);
+    try {
+      expect(reopened.prepare("SELECT name FROM sqlite_schema WHERE type = 'table'").all()).toEqual(
+        [{ name: "offline_messages" }],
+      );
+    } finally {
+      reopened.close();
     }
   });
 
