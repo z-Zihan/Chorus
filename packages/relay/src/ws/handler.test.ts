@@ -52,6 +52,7 @@ describe("Relay transport receipt protocol", () => {
   let database: DatabaseContext;
   let registry: HubRegistry;
   let offlineStore: OfflineStore;
+  let roomManager: RoomManager;
   let app: ReturnType<typeof Fastify>;
   const sockets: WebSocket[] = [];
 
@@ -60,7 +61,7 @@ describe("Relay transport receipt protocol", () => {
     database = createDatabase(join(directory, "relay.db"));
     registry = new HubRegistry(database);
     offlineStore = new OfflineStore(database);
-    const roomManager = new RoomManager(database);
+    roomManager = new RoomManager(database);
     app = Fastify({ logger: false });
     await app.register(websocket);
     registerWebSocket(app, {
@@ -187,6 +188,32 @@ describe("Relay transport receipt protocol", () => {
     });
     expect(await next(() => true)).toMatchObject({ type: "presence", hubId: recipient.hubId });
     expect(offlineStore.getForHub(recipient.hubId)).toEqual(messages);
+  });
+
+  it("broadcasts a Room departure only once when the member retries leave", async () => {
+    registry.register("owner", "owner", "Owner");
+    registry.register("member", "member", "Member");
+    const room = roomManager.createRoom("Room", "owner");
+    roomManager.joinRoom(room.id, "member");
+    const owner = await connect("owner");
+    const member = await connect("member");
+    const leave = JSON.stringify({ type: "room:leave", roomId: room.id });
+    member.socket.send(leave);
+    member.socket.send(leave);
+    // Wait until both requests have been handled, then drain the owner's ordered stream.
+    member.socket.send(JSON.stringify({ type: "ping" }));
+    await member.next((message) => message.type === "pong");
+    owner.socket.send(JSON.stringify({ type: "ping" }));
+    const eventOrPong = (message: RelayServerMessage) =>
+      message.type === "room:event" || message.type === "pong";
+    expect(await owner.next(eventOrPong)).toEqual({
+      type: "room:event",
+      roomId: room.id,
+      event: "leave",
+      hubId: "member",
+    });
+    expect(await owner.next(eventOrPong)).toEqual({ type: "pong" });
+    expect(roomManager.isMember(room.id, "member")).toBe(false);
   });
 
   it("reports failed instead of queued when persistence fails and handles the next ping", async () => {

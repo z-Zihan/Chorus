@@ -328,6 +328,7 @@ export function registerWebSocket(app: FastifyInstance, dependencies: WebSocketD
             members: roomManager.getMembers(message.roomId),
           } satisfies RelayServerMessage);
         } else if (message.type === "room:leave" && typeof message.roomId === "string") {
+          if (!roomManager.isMember(message.roomId, hubId)) return;
           roomManager.leaveRoom(message.roomId, hubId);
           broadcastRoomEvent(registry, roomManager, message.roomId, "leave", hubId);
         } else if (message.type === "room_cas") {
