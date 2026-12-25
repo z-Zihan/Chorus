@@ -2,6 +2,7 @@ import type {
   HubEnvelope,
   RelayClientMessage,
   RelayServerMessage,
+  RoomMember,
   TransportStatusUpdate,
 } from "@chorus/shared";
 import { HEARTBEAT_INTERVAL_MS } from "@chorus/shared";
@@ -102,15 +103,15 @@ function notifyEnvelopeSender(
   } satisfies RelayServerMessage);
 }
 
-function broadcastRoomEvent(
+export function broadcastRoomEvent(
   registry: HubRegistry,
-  roomManager: RoomManager,
+  members: RoomMember[],
   roomId: string,
   event: "join" | "leave" | "invite",
   hubId: string,
 ): void {
   const message: RelayServerMessage = { type: "room:event", roomId, event, hubId };
-  for (const member of roomManager.getMembers(roomId)) {
+  for (const member of members) {
     const socket = registry.getSocket(member.hubId);
     if (socket) sendJson(socket, message);
   }
@@ -321,16 +322,18 @@ export function registerWebSocket(app: FastifyInstance, dependencies: WebSocketD
           // Always broadcast the join event: membership may have been established
           // through the REST invitation flow (skipping the branch above), and the
           // other members rely on this signal to refresh stale member caches.
-          broadcastRoomEvent(registry, roomManager, message.roomId, "join", hubId);
+          const members = roomManager.getMembers(message.roomId);
+          broadcastRoomEvent(registry, members, message.roomId, "join", hubId);
           sendJson(socket, {
             type: "room:members",
             roomId: message.roomId,
-            members: roomManager.getMembers(message.roomId),
+            members,
           } satisfies RelayServerMessage);
         } else if (message.type === "room:leave" && typeof message.roomId === "string") {
           if (!roomManager.isMember(message.roomId, hubId)) return;
           roomManager.leaveRoom(message.roomId, hubId);
-          broadcastRoomEvent(registry, roomManager, message.roomId, "leave", hubId);
+          const members = roomManager.getMembers(message.roomId);
+          broadcastRoomEvent(registry, members, message.roomId, "leave", hubId);
         } else if (message.type === "room_cas") {
           if (!validRoomCasMessage(message) || !roomManager.isMember(message.roomId, hubId)) {
             socket.close(1008, "Invalid or unauthorized Room CAS");

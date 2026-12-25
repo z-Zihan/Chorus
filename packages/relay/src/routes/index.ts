@@ -8,7 +8,7 @@ import {
 import type { HubRegistry } from "../hub-registry.js";
 import type { RoomManager } from "../room-manager.js";
 import { OPEN_SOCKET_STATE, sendJson } from "../socket.js";
-import { broadcastPresence } from "../ws/handler.js";
+import { broadcastPresence, broadcastRoomEvent } from "../ws/handler.js";
 
 interface RouteDependencies {
   registry: HubRegistry;
@@ -230,7 +230,9 @@ export function registerRoutes(app: FastifyInstance, dependencies: RouteDependen
       return reply.code(403).send({ error: "Room membership required" });
     }
     roomManager.leaveRoom(request.params.id, callerHubId);
-    return reply.send({ members: roomManager.getMembers(request.params.id) });
+    const members = roomManager.getMembers(request.params.id);
+    broadcastRoomEvent(registry, members, request.params.id, "leave", callerHubId);
+    return reply.send({ members });
   });
 
   app.post<{ Params: { id: string } }>("/api/rooms/:id/invite", (request, reply) => {

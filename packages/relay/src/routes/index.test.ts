@@ -543,6 +543,7 @@ describe("Relay HTTP authorization and Room invitations", () => {
   });
 
   it("lets a member leave a Room and returns the remaining members", async () => {
+    const remaining = attachSocket("hub-a");
     const room = (await createRoom()).json() as { id: string };
     roomManager.inviteToRoom(room.id, "hub-b", "hub-a");
     roomManager.respondToInvitation(room.id, "hub-b", "accepted");
@@ -557,6 +558,13 @@ describe("Relay HTTP authorization and Room invitations", () => {
     expect(body.members.map((member) => member.hubId)).toEqual(["hub-a"]);
     expect(body.members[0]).toMatchObject({ hubId: "hub-a", displayName: "HUB-A" });
     expect(roomManager.isMember(room.id, "hub-b")).toBe(false);
+    expect(remaining.send).toHaveBeenCalledOnce();
+    expect(JSON.parse(vi.mocked(remaining.send).mock.calls[0]?.[0] ?? "null")).toEqual({
+      type: "room:event",
+      roomId: room.id,
+      event: "leave",
+      hubId: "hub-b",
+    });
   });
 
   it("rejects leaving a Room for non-members, missing Rooms, and unauthenticated callers", async () => {
