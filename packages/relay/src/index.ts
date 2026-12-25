@@ -105,15 +105,23 @@ async function main(): Promise<void> {
   offlineStore.cleanupExpired();
   const cleanupTimer = setInterval(
     () => {
-      const removed = offlineStore.cleanupExpired();
-      if (removed > 0) app.log.info({ removed }, "Expired offline messages removed");
+      try {
+        const removed = offlineStore.cleanupExpired();
+        if (removed > 0) app.log.info({ removed }, "Expired offline messages removed");
+      } catch (error) {
+        app.log.error({ err: error }, "Offline message cleanup failed");
+      }
     },
     60 * 60 * 1_000,
   );
   cleanupTimer.unref();
   const checkpointTimer = setInterval(
     () => {
-      database.sqlite.pragma("wal_checkpoint(PASSIVE)");
+      try {
+        database.sqlite.pragma("wal_checkpoint(PASSIVE)");
+      } catch (error) {
+        app.log.error({ err: error }, "Relay WAL checkpoint failed");
+      }
     },
     5 * 60 * 1_000,
   );

@@ -1,0 +1,103 @@
+import { EventEmitter } from "node:events";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), fatal: vi.fn() };
+const app = {
+  log,
+  register: vi.fn(),
+  get: vi.fn(),
+  post: vi.fn(),
+  delete: vi.fn(),
+  listen: vi.fn(),
+  close: vi.fn(),
+};
+const sqlite = { pragma: vi.fn(), close: vi.fn() };
+const shutdown = vi.fn();
+const signals = new EventEmitter();
+
+vi.mock("fastify", () => ({ default: () => app }));
+vi.mock("./utils/logger.js", () => ({ logger: log }));
+vi.mock("./db/index.js", () => ({ createDatabase: () => ({ sqlite }) }));
+vi.mock("./hub-registry.js", () => ({
+  HubRegistry: class {
+    shutdown = shutdown;
+  },
+}));
+
+describe("Relay lifecycle", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    vi.stubEnv("RELAY_HOST", "127.0.0.1");
+    vi.stubEnv("RELAY_JWT_SECRET", "test-secret");
+    // Capture only the entry point's signal handlers, without signalling the test runner.
+    vi.stubGlobal(
+      "process",
+      Object.create(process, {
+        once: { value: signals.once.bind(signals) },
+        exit: { value: vi.fn() },
+      }),
+    );
+  });
+
+  afterEach(() => {
+    signals.removeAllListeners();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.clearAllMocks();
+    vi.resetModules();
+  });
+
+  async function start() {
+    const { OfflineStore } = await import("./offline-store.js");
+    const cleanup = vi.spyOn(OfflineStore.prototype, "cleanupExpired").mockReturnValue(0);
+    await import("./index.js");
+    expect(app.listen).toHaveBeenCalledOnce();
+    return cleanup;
+  }
+
+  it("retries a failed WAL checkpoint at the next five-minute interval", async () => {
+    await start();
+    const error = new Error("database is busy");
+    sqlite.pragma.mockImplementationOnce(() => {
+      throw error;
+    });
+    vi.advanceTimersByTime(5 * 60_000);
+    expect(log.error).toHaveBeenCalledWith({ err: error }, expect.any(String));
+    vi.advanceTimersByTime(5 * 60_000);
+    expect(sqlite.pragma).toHaveBeenCalledTimes(2);
+    expect(sqlite.pragma).toHaveBeenLastCalledWith("wal_checkpoint(PASSIVE)");
+  });
+
+  it("retries a failed hourly cleanup and logs the next removal count", async () => {
+    const cleanup = await start();
+    const error = new Error("database is busy");
+    cleanup
+      .mockImplementationOnce(() => {
+        throw error;
+      })
+      .mockReturnValueOnce(3);
+    vi.advanceTimersByTime(60 * 60_000);
+    expect(log.error).toHaveBeenCalledWith({ err: error }, expect.any(String));
+    vi.advanceTimersByTime(60 * 60_000);
+    expect(cleanup).toHaveBeenCalledTimes(3);
+    expect(log.info).toHaveBeenCalledWith({ removed: 3 }, expect.any(String));
+  });
+
+  it("cleans before listening and stops both timers before closing SQLite once", async () => {
+    const cleanup = await start();
+    expect(cleanup).toHaveBeenCalledBefore(app.listen);
+    signals.emit("SIGTERM");
+    signals.emit("SIGINT");
+    await Promise.resolve();
+    expect(shutdown).toHaveBeenCalledOnce();
+    expect(shutdown).toHaveBeenCalledBefore(app.close);
+    expect(app.close).toHaveBeenCalledOnce();
+    expect(app.close).toHaveBeenCalledBefore(sqlite.close);
+    expect(sqlite.close).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(60 * 60_000);
+    expect(cleanup).toHaveBeenCalledOnce();
+    expect(sqlite.pragma).not.toHaveBeenCalled();
+  });
+});
