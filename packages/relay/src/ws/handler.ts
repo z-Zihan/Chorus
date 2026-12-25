@@ -121,8 +121,10 @@ function validEnvelope(value: unknown): value is HubEnvelope {
   const envelope = value as Partial<HubEnvelope>;
   return (
     typeof envelope.id === "string" &&
+    envelope.id.trim().length > 0 &&
     typeof envelope.from === "string" &&
     typeof envelope.to === "string" &&
+    envelope.to.trim().length > 0 &&
     typeof envelope.type === "string" &&
     typeof envelope.timestamp === "number" &&
     typeof envelope.nonce === "string" &&

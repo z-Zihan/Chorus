@@ -1,4 +1,5 @@
 import { generateKeyPairSync, sign, type KeyObject } from "node:crypto";
+import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -79,6 +80,23 @@ describe("Relay transport receipt protocol", () => {
     await app.close();
     database.sqlite.close();
     rmSync(directory, { recursive: true, force: true });
+  });
+
+  it.each([
+    { id: "", to: "recipient" },
+    { id: "envelope-1", to: "" },
+    { id: "   ", to: "recipient" },
+    { id: "envelope-1", to: "   " },
+  ])("rejects blank envelope identifiers before queuing (id=$id, to=$to)", async ({ id, to }) => {
+    registry.register("sender", "sender", "Sender");
+    registry.register("recipient", "recipient", "Recipient");
+    const { socket, next } = await connect("sender");
+    await next((message) => message.type === "presence");
+
+    socket.send(JSON.stringify({ type: "message", envelope: directEnvelope("sender", to, id) }));
+    const [code] = await Promise.race([once(socket, "close"), once(socket, "message")]);
+    expect(offlineStore.getForHub(to)).toEqual([]);
+    expect(code).toBe(1008);
   });
 
   it("retains ciphertext until the recipient returns a valid signed receipt", async () => {
