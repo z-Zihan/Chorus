@@ -324,6 +324,40 @@ describe("Relay Hub tokens", () => {
 });
 
 describe("Relay transport receipts", () => {
+  it.each([
+    { messageId: "" },
+    { messageId: 42 },
+    { timestamp: null },
+    { timestamp: "1000" },
+    { status: "pending" },
+  ])("rejects a signed receipt with invalid fields %j", (invalid) => {
+    const recipient = ed25519Identity();
+    const unsigned = {
+      messageId: "envelope-1",
+      recipientHubId: recipient.publicKey,
+      status: "persisted",
+      timestamp: 1_000,
+      ...invalid,
+    };
+    const receipt = { ...unsigned, signature: signCanonical(unsigned, recipient.privateKey) };
+    expect(verifyTransportReceipt(receipt as TransportReceipt, recipient.publicKey)).toBe(false);
+  });
+
+  it("rejects a receipt with a byte array instead of a string signature", () => {
+    const recipient = ed25519Identity();
+    const unsigned = {
+      messageId: "envelope-1",
+      recipientHubId: recipient.publicKey,
+      status: "persisted" as const,
+      timestamp: 1_000,
+    };
+    const signature = Array.from(
+      sign(null, Buffer.from(canonicalize(unsigned)), recipient.privateKey),
+    );
+    // @ts-expect-error JSON input can have a non-string signature.
+    expect(verifyTransportReceipt({ ...unsigned, signature }, recipient.publicKey)).toBe(false);
+  });
+
   it("accepts only a receipt signed by its authenticated recipient", () => {
     const keyPair = generateKeyPairSync("ed25519");
     const jwk = keyPair.publicKey.export({ format: "jwk" });

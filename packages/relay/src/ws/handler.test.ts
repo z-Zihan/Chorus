@@ -139,6 +139,33 @@ describe("Relay transport receipt protocol", () => {
     expect(offlineStore.getForHub(recipient.hubId)).toEqual([]);
   });
 
+  it("keeps the queued envelope when a signed receipt omits its timestamp", async () => {
+    const recipient = createIdentity();
+    registry.register(recipient.hubId, recipient.hubId, "Recipient");
+    const envelope = directEnvelope("sender", recipient.hubId, "envelope-1");
+    offlineStore.store(envelope, recipient.hubId);
+    const { socket, next } = await connect(recipient.hubId);
+    await next((message) => message.type === "offline_messages");
+
+    const unsigned = {
+      messageId: envelope.id,
+      recipientHubId: recipient.hubId,
+      status: "persisted",
+    };
+    const signature = sign(null, Buffer.from(canonicalize(unsigned)), recipient.privateKey);
+    socket.send(
+      JSON.stringify({
+        type: "transport_receipt",
+        ...unsigned,
+        signature: signature.toString("base64"),
+      }),
+    );
+    socket.send(JSON.stringify({ type: "ping" }));
+    const [code] = await Promise.race([once(socket, "close"), once(socket, "message")]);
+    expect(offlineStore.getForHub(recipient.hubId)).toEqual([envelope]);
+    expect(code).toBe(1008);
+  });
+
   it("replays 51 offline messages in ordered batches of 50 and 1 until acknowledged", async () => {
     const sender = createIdentity();
     const recipient = createIdentity();
