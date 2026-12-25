@@ -44,6 +44,7 @@ describe("Relay HTTP authorization and Room invitations", () => {
   });
 
   afterEach(async () => {
+    vi.useRealTimers();
     await app.close();
     database.sqlite.close();
     rmSync(directory, { recursive: true, force: true });
@@ -197,6 +198,80 @@ describe("Relay HTTP authorization and Room invitations", () => {
     }
     expect(response?.statusCode).toBe(429);
     expect(response?.headers["retry-after"]).toBe("60");
+  });
+
+  it("limits challenges independently by Hub and IP until the minute boundary", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 1_000 });
+    const first = registrationIdentity().hubId;
+    const second = registrationIdentity().hubId;
+    const challenge = (hubId: string, remoteAddress: string) =>
+      app.inject({
+        method: "POST",
+        url: "/api/hubs/challenge",
+        remoteAddress,
+        payload: { hubId, publicKey: hubId, displayName: "Hub" },
+      });
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      expect((await challenge(first, "192.0.2.1")).statusCode).toBe(200);
+    }
+    vi.setSystemTime(60_999);
+    expect((await challenge(first, "192.0.2.2")).statusCode).toBe(429);
+    expect((await challenge(second, "192.0.2.1")).statusCode).toBe(429);
+    expect((await challenge(second, "192.0.2.2")).statusCode).toBe(200);
+    vi.setSystemTime(61_000);
+    expect((await challenge(first, "192.0.2.1")).statusCode).toBe(200);
+  });
+
+  it("counts failed registration attempts per IP separately from challenges", async () => {
+    const register = (remoteAddress: string) =>
+      app.inject({
+        method: "POST",
+        url: "/api/hubs/register",
+        remoteAddress,
+        payload: { challengeId: "unknown", signature: "invalid" },
+      });
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      expect((await register("192.0.2.1")).statusCode).toBe(401);
+    }
+    const limited = await register("192.0.2.1");
+    expect(limited.statusCode).toBe(429);
+    expect(limited.headers["retry-after"]).toBe("60");
+    expect((await register("192.0.2.2")).statusCode).toBe(401);
+    const hubId = registrationIdentity().hubId;
+    const challenge = await app.inject({
+      method: "POST",
+      url: "/api/hubs/challenge",
+      remoteAddress: "192.0.2.1",
+      payload: { hubId, publicKey: hubId, displayName: "Hub" },
+    });
+    expect(challenge.statusCode).toBe(200);
+  });
+
+  it("allows renewal at capacity while refusing a new Hub", async () => {
+    const existing = registrationIdentity();
+    const newcomer = registrationIdentity();
+    registry.register(existing.hubId, existing.hubId, "Existing");
+    for (let i = 0; i < 6; i += 1) registry.register(`hub-${i}`, "key", "Hub");
+    const register = async (identity: ReturnType<typeof registrationIdentity>) => {
+      const { hubId } = identity;
+      const challenge = (
+        await app.inject({
+          method: "POST",
+          url: "/api/hubs/challenge",
+          payload: { hubId, publicKey: hubId, displayName: "Hub" },
+        })
+      ).json();
+      return app.inject({
+        method: "POST",
+        url: "/api/hubs/register",
+        payload: { challengeId: challenge.challengeId, signature: identity.sign(challenge) },
+      });
+    };
+    expect((await register(newcomer)).statusCode).toBe(503);
+    expect(registry.get(newcomer.hubId)).toBeNull();
+    expect((await register(existing)).statusCode).toBe(201);
+    expect(registry.get(existing.hubId)?.authVersion).toBe(2);
+    expect(registry.list()).toHaveLength(10);
   });
 
   it("matches the Bearer scheme case-insensitively without changing the token", async () => {

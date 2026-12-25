@@ -3,11 +3,16 @@ import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { canonicalize, type HubEnvelope, type RelayServerMessage } from "@chorus/shared";
+import {
+  canonicalize,
+  HEARTBEAT_INTERVAL_MS,
+  type HubEnvelope,
+  type RelayServerMessage,
+} from "@chorus/shared";
 import websocket from "@fastify/websocket";
 import Fastify from "fastify";
 import WebSocket from "ws";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHubToken } from "../auth.js";
 import { createDatabase, type DatabaseContext } from "../db/index.js";
 import { HubRegistry } from "../hub-registry.js";
@@ -77,8 +82,10 @@ describe("Relay transport receipt protocol", () => {
 
   afterEach(async () => {
     registry.shutdown();
-    for (const socket of sockets) socket.close();
+    for (const socket of sockets.splice(0)) socket.close();
     await app.close();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
     database.sqlite.close();
     rmSync(directory, { recursive: true, force: true });
   });
@@ -252,13 +259,76 @@ describe("Relay transport receipt protocol", () => {
     await next((message) => message.type === "pong");
   });
 
-  it("rejects malformed registration frames without crashing the relay", async () => {
-    const hub = createIdentity();
-    registry.register(hub.hubId, hub.hubId, "Hub");
+  it("closes an unregistered connection at ten seconds", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const socket = openSocket();
+    await once(socket, "open");
+    const closed = once(socket, "close");
+    vi.advanceTimersByTime(9_999);
+    expect(socket.readyState).toBe(WebSocket.OPEN);
+    vi.advanceTimersByTime(1);
+    const [code, reason] = await closed;
+    expect(code).toBe(1008);
+    expect(reason.toString()).toBe("Registration required");
+  });
+
+  it("keeps a responsive Hub alive and stops heartbeats after a missed pong", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    registry.register("hub", "hub", "Hub");
+    await connect("hub");
+    const socket = registry.getSocket("hub");
+    if (!(socket instanceof WebSocket)) throw new Error("Missing registered socket");
+    const ping = vi.spyOn(socket, "ping").mockImplementation(() => {});
+    vi.advanceTimersByTime(HEARTBEAT_INTERVAL_MS);
+    expect(ping).toHaveBeenCalledOnce();
+    socket.emit("pong");
+    vi.advanceTimersByTime(HEARTBEAT_INTERVAL_MS);
+    expect(ping).toHaveBeenCalledTimes(2);
+    const closed = once(socket, "close");
+    vi.advanceTimersByTime(HEARTBEAT_INTERVAL_MS);
+    await closed;
+    expect(registry.getSocket("hub")).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("keeps the replacement connection online after the previous one closes", async () => {
+    registry.register("hub", "hub", "Hub");
+    const first = await connect("hub");
+    const previous = registry.getSocket("hub");
+    if (!(previous instanceof WebSocket)) throw new Error("Missing registered socket");
+    const closed = once(previous, "close");
+    const replacement = await connect("hub");
+    await closed;
+    expect(first.socket.readyState).not.toBe(WebSocket.OPEN);
+    expect(registry.get("hub")?.online).toBe(true);
+    replacement.socket.send(JSON.stringify({ type: "ping" }));
+    await replacement.next((message) => message.type === "pong");
+  });
+
+  it("filters blocked senders during offline replay without acknowledging their messages", async () => {
+    for (const id of ["blocked", "allowed", "recipient"]) registry.register(id, id, id);
+    const blocked = directEnvelope("blocked", "recipient", "before-block");
+    const allowed = directEnvelope("allowed", "recipient", "allowed");
+    offlineStore.store(blocked, "recipient");
+    offlineStore.store(allowed, "recipient");
+    registry.blockHub("recipient", "blocked");
+    const { next } = await connect("recipient");
+    expect(await next(() => true)).toEqual({ type: "offline_messages", envelopes: [allowed] });
+    expect(offlineStore.getForHub("recipient")).toEqual([blocked, allowed]);
+  });
+
+  function openSocket() {
     const address = app.server.address();
     if (!address || typeof address === "string") throw new Error("Missing Relay test address");
     const socket = new WebSocket(`ws://127.0.0.1:${address.port}/ws`);
     sockets.push(socket);
+    return socket;
+  }
+
+  it("rejects malformed registration frames without crashing the relay", async () => {
+    const hub = createIdentity();
+    registry.register(hub.hubId, hub.hubId, "Hub");
+    const socket = openSocket();
     await new Promise<void>((resolve) => socket.once("open", () => resolve()));
     // Valid hubId but token omitted: must be rejected, never throw past the listener.
     socket.send(JSON.stringify({ type: "register", hubId: hub.hubId }));
@@ -272,10 +342,7 @@ describe("Relay transport receipt protocol", () => {
     socket: WebSocket;
     next: (predicate: (message: RelayServerMessage) => boolean) => Promise<RelayServerMessage>;
   }> {
-    const address = app.server.address();
-    if (!address || typeof address === "string") throw new Error("Missing Relay test address");
-    const socket = new WebSocket(`ws://127.0.0.1:${address.port}/ws`);
-    sockets.push(socket);
+    const socket = openSocket();
     const messages: RelayServerMessage[] = [];
     const waiters = new Set<{
       predicate: (message: RelayServerMessage) => boolean;

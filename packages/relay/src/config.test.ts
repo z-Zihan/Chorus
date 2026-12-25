@@ -26,6 +26,13 @@ describe("Relay network security config", () => {
     ).toThrow("at least 32 characters");
   });
 
+  it("checks the 32-character minimum after trimming the configured secret", () => {
+    const env = { RELAY_HOST: " 0.0.0.0 ", RELAY_JWT_SECRET: ` ${"a".repeat(31)} ` };
+    expect(() => resolveRelaySecurityConfig(env)).toThrow("at least 32 characters");
+    env.RELAY_JWT_SECRET = ` ${"a".repeat(32)} `;
+    expect(resolveRelaySecurityConfig(env)).toEqual({ host: "0.0.0.0", jwtSecret: "a".repeat(32) });
+  });
+
   it("allows public binding with an explicit strong secret", () => {
     expect(
       resolveRelaySecurityConfig({

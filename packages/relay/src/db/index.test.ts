@@ -86,8 +86,13 @@ describe("Relay database startup migrations", () => {
     legacy.close();
 
     database = createDatabase(dbPath);
-    const room = database.sqlite.prepare("SELECT name FROM rooms WHERE id = ?").get("room-a");
-    expect(room).toEqual({ name: "Existing Room" });
+    const room = database.sqlite
+      .prepare("SELECT name, revision, key_epoch FROM rooms WHERE id = ?")
+      .get("room-a");
+    expect(room).toEqual({ name: "Existing Room", revision: 1, key_epoch: 1 });
+    expect(
+      database.sqlite.prepare("SELECT auth_version FROM hubs WHERE hub_id = ?").get("hub-a"),
+    ).toEqual({ auth_version: 1 });
 
     database.sqlite
       .prepare(
@@ -107,5 +112,28 @@ describe("Relay database startup migrations", () => {
         )
         .get("room-a", "hub-b"),
     ).toEqual({ status: "pending" });
+  });
+
+  it("preserves version counters and reapplies connection settings on reopen", () => {
+    directory = mkdtempSync(join(tmpdir(), "chorus-relay-migration-"));
+    const dbPath = join(directory, "nested", "relay.db");
+    database = createDatabase(dbPath);
+    database.sqlite.exec(`
+      INSERT INTO hubs (hub_id, public_key, display_name, auth_version, created_at, updated_at)
+        VALUES ('hub', 'key', 'Hub', 7, 1, 1);
+      INSERT INTO rooms (id, name, created_by, created_at, revision, key_epoch)
+        VALUES ('room', 'Room', 'hub', 1, 8, 3);
+    `);
+    database.sqlite.close();
+    database = createDatabase(dbPath);
+    const { sqlite } = database;
+    expect(sqlite.pragma("journal_mode", { simple: true })).toBe("wal");
+    expect(sqlite.pragma("synchronous", { simple: true })).toBe(2);
+    expect(sqlite.pragma("foreign_keys", { simple: true })).toBe(1);
+    expect(sqlite.prepare("SELECT auth_version FROM hubs").get()).toEqual({ auth_version: 7 });
+    expect(sqlite.prepare("SELECT revision, key_epoch FROM rooms").get()).toEqual({
+      revision: 8,
+      key_epoch: 3,
+    });
   });
 });

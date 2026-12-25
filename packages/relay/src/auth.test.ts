@@ -79,6 +79,17 @@ describe("RegistrationChallengeStore", () => {
     expect(challenges.consume("missing-challenge", "c2ln")).toBeNull();
   });
 
+  it("accepts a challenge one millisecond before expiry", () => {
+    let now = 10_000;
+    const challenges = new RegistrationChallengeStore(1_000, () => now);
+    const identity = ed25519Identity();
+    const challenge = challenges.create(identity.publicKey, identity.publicKey, "Hub");
+    now = challenge.expiresAt - 1;
+    expect(
+      challenges.consume(challenge.challengeId, signCanonical(challenge, identity.privateKey)),
+    ).toEqual(challenge);
+  });
+
   it("rejects and discards a challenge once its expiry is reached", () => {
     let now = 10_000;
     const challenges = new RegistrationChallengeStore(1_000, () => now);
