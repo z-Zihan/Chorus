@@ -424,6 +424,23 @@ describe("Relay HTTP authorization and Room invitations", () => {
     expect(body.hubs[1]).toEqual({ hubId: "hub-missing", online: false });
   });
 
+  it("reports only open sockets as online during discovery", async () => {
+    attachSocket("hub-b");
+    attachSocket("hub-c", 2); // CLOSING, before the close listener removes it.
+    const response = await app.inject({
+      method: "POST",
+      url: "/api/hubs/discover",
+      headers: authorization("hub-a"),
+      payload: { hubIds: ["hub-b", "hub-c"] },
+    });
+    expect(response.json()).toMatchObject({
+      hubs: [
+        { hubId: "hub-b", online: true },
+        { hubId: "hub-c", online: false },
+      ],
+    });
+  });
+
   it("rejects unauthenticated discovery and malformed hubIds", async () => {
     const unauthenticated = await app.inject({
       method: "POST",

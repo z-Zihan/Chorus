@@ -7,7 +7,7 @@ import {
 } from "../auth.js";
 import type { HubRegistry } from "../hub-registry.js";
 import type { RoomManager } from "../room-manager.js";
-import { sendJson } from "../socket.js";
+import { OPEN_SOCKET_STATE, sendJson } from "../socket.js";
 import { broadcastPresence } from "../ws/handler.js";
 
 interface RouteDependencies {
@@ -138,7 +138,7 @@ export function registerRoutes(app: FastifyInstance, dependencies: RouteDependen
     const discovered = body.hubIds.map((hubId) => {
       const hub = registry.get(hubId as string);
       return hub
-        ? { ...hub, online: registry.getSocket(hub.hubId) !== null }
+        ? { ...hub, online: registry.getSocket(hub.hubId)?.readyState === OPEN_SOCKET_STATE }
         : { hubId, online: false };
     });
     return reply.send({ hubs: discovered });
