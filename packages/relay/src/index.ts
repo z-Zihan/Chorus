@@ -134,10 +134,22 @@ async function main(): Promise<void> {
     logger.info({ signal }, "Relay shutdown started");
     clearInterval(cleanupTimer);
     clearInterval(checkpointTimer);
-    registry.shutdown();
-    await app.close();
-    database.sqlite.close();
-    logger.info({ signal }, "Relay shutdown completed");
+    const steps = [
+      ["registry", () => registry.shutdown()],
+      ["http", () => app.close()],
+      ["sqlite", () => database.sqlite.close()],
+    ] as const;
+    let failed = false;
+    for (const [step, stop] of steps) {
+      try {
+        await stop();
+      } catch (error) {
+        failed = true;
+        process.exitCode = 1;
+        logger.error({ err: error, signal, step }, "Relay shutdown step failed");
+      }
+    }
+    if (!failed) logger.info({ signal }, "Relay shutdown completed");
   };
   process.once("SIGINT", () => void close("SIGINT"));
   process.once("SIGTERM", () => void close("SIGTERM"));

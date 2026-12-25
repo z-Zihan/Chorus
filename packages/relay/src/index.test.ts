@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { setImmediate } from "node:timers/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), fatal: vi.fn() };
@@ -35,6 +36,7 @@ describe("Relay lifecycle", () => {
       Object.create(process, {
         once: { value: signals.once.bind(signals) },
         exit: { value: vi.fn() },
+        exitCode: { value: 0, writable: true },
       }),
     );
   });
@@ -90,7 +92,7 @@ describe("Relay lifecycle", () => {
     expect(cleanup).toHaveBeenCalledBefore(app.listen);
     signals.emit("SIGTERM");
     signals.emit("SIGINT");
-    await Promise.resolve();
+    await setImmediate();
     expect(shutdown).toHaveBeenCalledOnce();
     expect(shutdown).toHaveBeenCalledBefore(app.close);
     expect(app.close).toHaveBeenCalledOnce();
@@ -99,5 +101,25 @@ describe("Relay lifecycle", () => {
     vi.advanceTimersByTime(60 * 60_000);
     expect(cleanup).toHaveBeenCalledOnce();
     expect(sqlite.pragma).not.toHaveBeenCalled();
+  });
+
+  it.each(["registry", "http", "sqlite"])("finishes shutdown when %s fails", async (step) => {
+    await start();
+    const error = new Error(`${step} close failed`);
+    if (step === "http") app.close.mockRejectedValueOnce(error);
+    else
+      (step === "registry" ? shutdown : sqlite.close).mockImplementationOnce(() => {
+        throw error;
+      });
+
+    signals.emit("SIGINT");
+    await setImmediate();
+    expect(app.close).toHaveBeenCalledOnce();
+    expect(sqlite.close).toHaveBeenCalledOnce();
+    expect(log.error).toHaveBeenCalledWith(
+      expect.objectContaining({ err: error, signal: "SIGINT", step }),
+      expect.any(String),
+    );
+    expect(process.exitCode).toBe(1);
   });
 });
