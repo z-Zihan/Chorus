@@ -158,6 +158,21 @@ fn retention_cutoff_is_exclusive() {
 }
 
 #[test]
+fn retention_expires_logs_one_millisecond_after_seven_days_and_keeps_future_logs() {
+    let dir = TempDir::new("precision");
+    let modified = at(10_000_000);
+    let boundary = modified + Duration::from_secs(604_800);
+    let log = dir.file("chorus.log", "", modified);
+    let future = dir.file("chorus.log.future", "", boundary + Duration::from_secs(60));
+
+    remove_desktop_logs_older_than(dir.path(), boundary);
+    assert!(log.exists());
+    remove_desktop_logs_older_than(dir.path(), boundary + Duration::from_millis(1));
+    assert!(!log.exists());
+    assert!(future.exists());
+}
+
+#[test]
 fn retention_never_touches_non_chorus_logs() {
     let dir = TempDir::new("foreign");
     let now = at(10_000_000);
@@ -172,14 +187,56 @@ fn retention_never_touches_non_chorus_logs() {
 }
 
 #[test]
+fn retention_leaves_similarly_named_files_alone() {
+    let dir = TempDir::new("retention-names");
+    let old = at(1_000);
+    let unrelated = dir.file("chorus.logbook", "notes", old);
+    let log = dir.file("chorus.log.2026-12-01", "", old);
+
+    remove_desktop_logs_older_than(dir.path(), old + Duration::from_secs(8 * 24 * 60 * 60));
+
+    assert!(unrelated.exists());
+    assert!(!log.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn retention_leaves_symlinks_to_expired_files_alone() {
+    let dir = TempDir::new("retention-links");
+    let target = dir.file("server.log", "", at(1_000));
+    let link = dir.path().join("chorus.log.link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    remove_desktop_logs_older_than(dir.path(), at(10_000_000));
+
+    assert!(link.is_symlink());
+    assert!(target.exists());
+}
+
+#[test]
 fn retention_with_now_before_retention_window_keeps_everything() {
-    // `checked_sub` underflow falls back to UNIX_EPOCH; nothing can be older than that.
+    // The cutoff is before the Unix epoch, so a file at the epoch is still fresh.
     let dir = TempDir::new("underflow");
     let path = dir.file("chorus.log", "", SystemTime::UNIX_EPOCH);
 
     remove_desktop_logs_older_than(dir.path(), at(60));
 
     assert!(path.exists());
+}
+
+#[cfg(all(unix, target_pointer_width = "64"))]
+#[test]
+fn retention_keeps_pre_epoch_logs_when_the_cutoff_underflows() {
+    let dir = TempDir::new("cutoff-underflow");
+    // One second above the minimum signed 64-bit Unix timestamp.
+    let now = SystemTime::UNIX_EPOCH - Duration::from_secs(i64::MAX.unsigned_abs());
+    assert!(now.checked_sub(DESKTOP_LOG_RETENTION).is_none());
+    let modified = SystemTime::UNIX_EPOCH - Duration::from_secs(60);
+    let log = dir.file("chorus.log", "", modified);
+
+    remove_desktop_logs_older_than(dir.path(), now);
+
+    assert!(log.exists());
 }
 
 #[test]
@@ -225,6 +282,57 @@ fn read_logs_concatenates_files_oldest_first_and_skips_non_json_lines() {
 }
 
 #[test]
+fn read_logs_ignores_similarly_named_files() {
+    let dir = TempDir::new("read-names");
+    dir.file("chorus.log", &record_lines(0..1), at(1_000));
+    dir.file("chorus.log.2026-12-01", &record_lines(1..2), at(2_000));
+    dir.file("chorus.logger", &record_lines(2..3), at(3_000));
+    dir.file("chorus.log-old", &record_lines(3..4), at(4_000));
+
+    let records = read_desktop_logs(dir.path(), None).unwrap();
+    assert_eq!(record_numbers(&records), [0, 1]);
+}
+
+#[test]
+fn read_logs_skips_matching_directories() {
+    let dir = TempDir::new("log-directory");
+    std::fs::create_dir(dir.path().join("chorus.log.archive")).unwrap();
+    dir.file("chorus.log", &record_lines(0..1), at(1_000));
+
+    let records = read_desktop_logs(dir.path(), None).unwrap();
+    assert_eq!(record_numbers(&records), [0]);
+}
+
+#[cfg(unix)]
+#[test]
+fn read_logs_skips_symlinks_to_files_outside_the_log_directory() {
+    let dir = TempDir::new("read-links");
+    let outside = TempDir::new("read-target");
+    let target = outside.file("private.json", &record_lines(1..2), at(2_000));
+    std::os::unix::fs::symlink(target, dir.path().join("chorus.log.link")).unwrap();
+    dir.file("chorus.log", &record_lines(0..1), at(1_000));
+
+    let records = read_desktop_logs(dir.path(), None).unwrap();
+    assert_eq!(record_numbers(&records), [0]);
+}
+
+#[test]
+fn read_logs_uses_daily_file_names_to_break_mtime_ties() {
+    let dir = TempDir::new("same-mtime");
+    // Copies of daily logs can all have the same timestamp.
+    for day in (1..=7).rev() {
+        dir.file(
+            &format!("chorus.log.2026-12-{day:02}"),
+            &record_lines(day..day + 1),
+            at(1_000),
+        );
+    }
+
+    let records = read_desktop_logs(dir.path(), Some(2)).unwrap();
+    assert_eq!(record_numbers(&records), [6, 7]);
+}
+
+#[test]
 fn read_logs_keeps_most_recent_records_up_to_limit() {
     let dir = TempDir::new("limit");
     dir.file("chorus.log.old", &record_lines(0..5), at(1_000));
@@ -241,6 +349,25 @@ fn read_logs_keeps_most_recent_records_up_to_limit() {
 }
 
 #[test]
+fn read_logs_counts_only_valid_records_across_file_boundaries() {
+    let dir = TempDir::new("span");
+    dir.file("chorus.log.归档", &record_lines(0..3), at(1_000));
+    dir.file("chorus.log", "{\"n\":3}\r\ninvalid\r\n{\"n\":4}", at(2_000));
+
+    let records = read_desktop_logs(dir.path(), Some(3)).unwrap();
+    assert_eq!(record_numbers(&records), [2, 3, 4]);
+}
+
+#[test]
+fn read_logs_reports_invalid_utf8_in_a_log_file() {
+    let dir = TempDir::new("invalid-encoding");
+    let path = dir.file("chorus.log", "", at(1_000));
+    std::fs::write(path, b"{\"n\":0}\n\xff\n").unwrap();
+
+    assert!(read_desktop_logs(dir.path(), None).is_err());
+}
+
+#[test]
 fn read_logs_defaults_to_500_and_caps_at_2000() {
     let dir = TempDir::new("cap");
     dir.file("chorus.log", &record_lines(0..2_500), at(1_000));
@@ -253,6 +380,11 @@ fn read_logs_defaults_to_500_and_caps_at_2000() {
     assert_eq!(records.len(), 2_000);
     assert_eq!(records[0]["n"], 500);
     assert_eq!(records[1_999]["n"], 2_499);
+
+    assert_eq!(
+        read_desktop_logs(dir.path(), Some(usize::MAX)).unwrap(),
+        records
+    );
 }
 
 #[test]
@@ -354,6 +486,37 @@ mod sidecar {
 
         // Drop after explicit kills must not panic either.
         drop(sidecar);
+    }
+
+    #[test]
+    fn concurrent_kills_release_and_reap_the_child() {
+        let app = mock_app();
+        let (sidecar, pid) = spawn(&app, "sleep", &["30"]);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    start.wait();
+                    sidecar.kill();
+                });
+            }
+        });
+
+        assert!(!holds_child(&sidecar));
+        assert!(wait_until(EXIT_TIMEOUT, || !is_alive(pid)));
+    }
+
+    #[test]
+    fn nonzero_exit_with_output_clears_and_reaps_the_child() {
+        let app = mock_app();
+        let (sidecar, pid) = spawn(
+            &app,
+            "sh",
+            &["-c", r"printf '\377\n'; printf 'error\n' >&2; exit 17"],
+        );
+
+        assert!(wait_until(EXIT_TIMEOUT, || !holds_child(&sidecar) && !is_alive(pid)));
+        sidecar.kill();
     }
 
     #[test]
