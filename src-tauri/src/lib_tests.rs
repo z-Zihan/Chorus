@@ -158,6 +158,21 @@ fn retention_cutoff_is_exclusive() {
 }
 
 #[test]
+fn retention_expires_logs_one_millisecond_after_seven_days_and_keeps_future_logs() {
+    let dir = TempDir::new("precision");
+    let modified = at(10_000_000);
+    let boundary = modified + Duration::from_secs(604_800);
+    let log = dir.file("chorus.log", "", modified);
+    let future = dir.file("chorus.log.future", "", boundary + Duration::from_secs(60));
+
+    remove_desktop_logs_older_than(dir.path(), boundary);
+    assert!(log.exists());
+    remove_desktop_logs_older_than(dir.path(), boundary + Duration::from_millis(1));
+    assert!(!log.exists());
+    assert!(future.exists());
+}
+
+#[test]
 fn retention_never_touches_non_chorus_logs() {
     let dir = TempDir::new("foreign");
     let now = at(10_000_000);
@@ -334,6 +349,25 @@ fn read_logs_keeps_most_recent_records_up_to_limit() {
 }
 
 #[test]
+fn read_logs_counts_only_valid_records_across_file_boundaries() {
+    let dir = TempDir::new("span");
+    dir.file("chorus.log.归档", &record_lines(0..3), at(1_000));
+    dir.file("chorus.log", "{\"n\":3}\r\ninvalid\r\n{\"n\":4}", at(2_000));
+
+    let records = read_desktop_logs(dir.path(), Some(3)).unwrap();
+    assert_eq!(record_numbers(&records), [2, 3, 4]);
+}
+
+#[test]
+fn read_logs_reports_invalid_utf8_in_a_log_file() {
+    let dir = TempDir::new("invalid-encoding");
+    let path = dir.file("chorus.log", "", at(1_000));
+    std::fs::write(path, b"{\"n\":0}\n\xff\n").unwrap();
+
+    assert!(read_desktop_logs(dir.path(), None).is_err());
+}
+
+#[test]
 fn read_logs_defaults_to_500_and_caps_at_2000() {
     let dir = TempDir::new("cap");
     dir.file("chorus.log", &record_lines(0..2_500), at(1_000));
@@ -346,6 +380,11 @@ fn read_logs_defaults_to_500_and_caps_at_2000() {
     assert_eq!(records.len(), 2_000);
     assert_eq!(records[0]["n"], 500);
     assert_eq!(records[1_999]["n"], 2_499);
+
+    assert_eq!(
+        read_desktop_logs(dir.path(), Some(usize::MAX)).unwrap(),
+        records
+    );
 }
 
 #[test]
@@ -447,6 +486,37 @@ mod sidecar {
 
         // Drop after explicit kills must not panic either.
         drop(sidecar);
+    }
+
+    #[test]
+    fn concurrent_kills_release_and_reap_the_child() {
+        let app = mock_app();
+        let (sidecar, pid) = spawn(&app, "sleep", &["30"]);
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| {
+                    start.wait();
+                    sidecar.kill();
+                });
+            }
+        });
+
+        assert!(!holds_child(&sidecar));
+        assert!(wait_until(EXIT_TIMEOUT, || !is_alive(pid)));
+    }
+
+    #[test]
+    fn nonzero_exit_with_output_clears_and_reaps_the_child() {
+        let app = mock_app();
+        let (sidecar, pid) = spawn(
+            &app,
+            "sh",
+            &["-c", r"printf '\377\n'; printf 'error\n' >&2; exit 17"],
+        );
+
+        assert!(wait_until(EXIT_TIMEOUT, || !holds_child(&sidecar) && !is_alive(pid)));
+        sidecar.kill();
     }
 
     #[test]
