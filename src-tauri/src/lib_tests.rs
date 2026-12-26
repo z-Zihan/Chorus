@@ -287,6 +287,22 @@ fn read_logs_skips_symlinks_to_files_outside_the_log_directory() {
 }
 
 #[test]
+fn read_logs_uses_daily_file_names_to_break_mtime_ties() {
+    let dir = TempDir::new("same-mtime");
+    // Copies of daily logs can all have the same timestamp.
+    for day in (1..=7).rev() {
+        dir.file(
+            &format!("chorus.log.2026-12-{day:02}"),
+            &record_lines(day..day + 1),
+            at(1_000),
+        );
+    }
+
+    let records = read_desktop_logs(dir.path(), Some(2)).unwrap();
+    assert_eq!(record_numbers(&records), [6, 7]);
+}
+
+#[test]
 fn read_logs_keeps_most_recent_records_up_to_limit() {
     let dir = TempDir::new("limit");
     dir.file("chorus.log.old", &record_lines(0..5), at(1_000));

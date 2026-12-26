@@ -126,9 +126,14 @@ fn desktop_log_files(log_dir: &Path) -> Vec<PathBuf> {
                 .and_then(|name| name.to_str())
                 .is_some_and(|name| name == "chorus.log" || name.starts_with("chorus.log."))
         })
+        .map(|path| {
+            let modified = path.metadata().and_then(|meta| meta.modified()).ok();
+            (modified, path)
+        })
         .collect::<Vec<_>>();
-    files.sort_by_key(|path| path.metadata().and_then(|meta| meta.modified()).ok());
-    files
+    // Snapshot each mtime once and break ties by the date in daily log names.
+    files.sort_unstable();
+    files.into_iter().map(|(_, path)| path).collect()
 }
 
 const DESKTOP_LOG_RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
