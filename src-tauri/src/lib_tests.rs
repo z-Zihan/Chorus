@@ -184,6 +184,20 @@ fn retention_leaves_similarly_named_files_alone() {
     assert!(!log.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn retention_leaves_symlinks_to_expired_files_alone() {
+    let dir = TempDir::new("retention-links");
+    let target = dir.file("server.log", "", at(1_000));
+    let link = dir.path().join("chorus.log.link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    remove_desktop_logs_older_than(dir.path(), at(10_000_000));
+
+    assert!(link.is_symlink());
+    assert!(target.exists());
+}
+
 #[test]
 fn retention_with_now_before_retention_window_keeps_everything() {
     // `checked_sub` underflow falls back to UNIX_EPOCH; nothing can be older than that.
@@ -247,6 +261,29 @@ fn read_logs_ignores_similarly_named_files() {
 
     let records = read_desktop_logs(dir.path(), None).unwrap();
     assert_eq!(record_numbers(&records), [0, 1]);
+}
+
+#[test]
+fn read_logs_skips_matching_directories() {
+    let dir = TempDir::new("log-directory");
+    std::fs::create_dir(dir.path().join("chorus.log.archive")).unwrap();
+    dir.file("chorus.log", &record_lines(0..1), at(1_000));
+
+    let records = read_desktop_logs(dir.path(), None).unwrap();
+    assert_eq!(record_numbers(&records), [0]);
+}
+
+#[cfg(unix)]
+#[test]
+fn read_logs_skips_symlinks_to_files_outside_the_log_directory() {
+    let dir = TempDir::new("read-links");
+    let outside = TempDir::new("read-target");
+    let target = outside.file("private.json", &record_lines(1..2), at(2_000));
+    std::os::unix::fs::symlink(target, dir.path().join("chorus.log.link")).unwrap();
+    dir.file("chorus.log", &record_lines(0..1), at(1_000));
+
+    let records = read_desktop_logs(dir.path(), None).unwrap();
+    assert_eq!(record_numbers(&records), [0]);
 }
 
 #[test]
