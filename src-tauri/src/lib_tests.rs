@@ -200,13 +200,28 @@ fn retention_leaves_symlinks_to_expired_files_alone() {
 
 #[test]
 fn retention_with_now_before_retention_window_keeps_everything() {
-    // `checked_sub` underflow falls back to UNIX_EPOCH; nothing can be older than that.
+    // The cutoff is before the Unix epoch, so a file at the epoch is still fresh.
     let dir = TempDir::new("underflow");
     let path = dir.file("chorus.log", "", SystemTime::UNIX_EPOCH);
 
     remove_desktop_logs_older_than(dir.path(), at(60));
 
     assert!(path.exists());
+}
+
+#[cfg(all(unix, target_pointer_width = "64"))]
+#[test]
+fn retention_keeps_pre_epoch_logs_when_the_cutoff_underflows() {
+    let dir = TempDir::new("cutoff-underflow");
+    // One second above the minimum signed 64-bit Unix timestamp.
+    let now = SystemTime::UNIX_EPOCH - Duration::from_secs(i64::MAX.unsigned_abs());
+    assert!(now.checked_sub(DESKTOP_LOG_RETENTION).is_none());
+    let modified = SystemTime::UNIX_EPOCH - Duration::from_secs(60);
+    let log = dir.file("chorus.log", "", modified);
+
+    remove_desktop_logs_older_than(dir.path(), now);
+
+    assert!(log.exists());
 }
 
 #[test]

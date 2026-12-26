@@ -143,9 +143,10 @@ fn remove_expired_desktop_logs(log_dir: &Path) {
 }
 
 fn remove_desktop_logs_older_than(log_dir: &Path, now: SystemTime) {
-    let cutoff = now
-        .checked_sub(DESKTOP_LOG_RETENTION)
-        .unwrap_or(SystemTime::UNIX_EPOCH);
+    let Some(cutoff) = now.checked_sub(DESKTOP_LOG_RETENTION) else {
+        // No representable modification time can be older than this cutoff.
+        return;
+    };
     for path in desktop_log_files(log_dir) {
         let is_expired = path
             .metadata()
