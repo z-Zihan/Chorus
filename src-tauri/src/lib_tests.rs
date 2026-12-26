@@ -172,6 +172,19 @@ fn retention_never_touches_non_chorus_logs() {
 }
 
 #[test]
+fn retention_leaves_similarly_named_files_alone() {
+    let dir = TempDir::new("retention-names");
+    let old = at(1_000);
+    let unrelated = dir.file("chorus.logbook", "notes", old);
+    let log = dir.file("chorus.log.2026-12-01", "", old);
+
+    remove_desktop_logs_older_than(dir.path(), old + Duration::from_secs(8 * 24 * 60 * 60));
+
+    assert!(unrelated.exists());
+    assert!(!log.exists());
+}
+
+#[test]
 fn retention_with_now_before_retention_window_keeps_everything() {
     // `checked_sub` underflow falls back to UNIX_EPOCH; nothing can be older than that.
     let dir = TempDir::new("underflow");
@@ -222,6 +235,18 @@ fn read_logs_concatenates_files_oldest_first_and_skips_non_json_lines() {
 
     let records = read_desktop_logs(dir.path(), None).unwrap();
     assert_eq!(record_numbers(&records), [1, 2, 3]);
+}
+
+#[test]
+fn read_logs_ignores_similarly_named_files() {
+    let dir = TempDir::new("read-names");
+    dir.file("chorus.log", &record_lines(0..1), at(1_000));
+    dir.file("chorus.log.2026-12-01", &record_lines(1..2), at(2_000));
+    dir.file("chorus.logger", &record_lines(2..3), at(3_000));
+    dir.file("chorus.log-old", &record_lines(3..4), at(4_000));
+
+    let records = read_desktop_logs(dir.path(), None).unwrap();
+    assert_eq!(record_numbers(&records), [0, 1]);
 }
 
 #[test]

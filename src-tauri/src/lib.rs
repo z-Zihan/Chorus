@@ -123,7 +123,7 @@ fn desktop_log_files(log_dir: &Path) -> Vec<PathBuf> {
         .filter(|path| {
             path.file_name()
                 .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with("chorus.log"))
+                .is_some_and(|name| name == "chorus.log" || name.starts_with("chorus.log."))
         })
         .collect::<Vec<_>>();
     files.sort_by_key(|path| path.metadata().and_then(|meta| meta.modified()).ok());
