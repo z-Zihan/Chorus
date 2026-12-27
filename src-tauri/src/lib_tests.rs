@@ -75,6 +75,61 @@ fn log_files_missing_dir_yields_nothing() {
 }
 
 #[test]
+fn log_io_errors_reach_stderr_and_allow_other_files_to_proceed() {
+    // Retention runs before the tracing subscriber is installed. Capture real
+    // stderr without changing other tests' global writers or permissions.
+    const CHILD: &str = "CHORUS_TEST_LOG_STDERR";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        for expected in [
+            "missing-log-directory",
+            "broken entry",
+            "chorus.log.swapped",
+            "chorus.log.gone",
+        ] {
+            assert!(stderr.contains(expected), "missing {expected} in {stderr}");
+        }
+        return;
+    }
+
+    let dir = TempDir::new("io-errors");
+    let missing = dir.path().join("missing-log-directory");
+    assert!(read_desktop_logs(&missing, None).unwrap().is_empty());
+
+    let old = dir.file("chorus.log.old", &record_lines(0..1), at(1_000));
+    let bad_entry = Err(io::Error::other("broken entry"));
+    let entries = std::iter::once(bad_entry).chain(std::fs::read_dir(dir.path()).unwrap());
+    assert_eq!(
+        sorted_desktop_logs(dir.path(), entries).as_slice(),
+        std::slice::from_ref(&old)
+    );
+
+    let gone = dir.path().join("chorus.log.gone");
+    let new = dir.file("chorus.log.new", &record_lines(1..2), at(2_000));
+    let records = read_desktop_log_files(vec![old.clone(), gone, new], Some(2)).unwrap();
+    assert_eq!(record_numbers(&records), [0, 1]);
+
+    // Simulate a file replaced by a directory between listing and deletion.
+    // This also fails when the tests run with elevated permissions.
+    let swapped = dir.path().join("chorus.log.swapped");
+    std::fs::create_dir(&swapped).unwrap();
+    let cutoff = SystemTime::now() + Duration::from_secs(60);
+    remove_desktop_logs_before(vec![swapped.clone(), old.clone()], cutoff);
+    assert!(swapped.is_dir());
+    assert!(!old.exists());
+}
+
+#[test]
 fn log_files_only_match_chorus_log_prefix() {
     let dir = TempDir::new("filter");
     let now = SystemTime::now();
@@ -351,11 +406,18 @@ fn read_logs_skips_oversized_lines_whole_and_checks_their_utf8() {
 #[test]
 fn read_logs_checks_utf8_even_outside_the_requested_tail() {
     let dir = TempDir::new("old-encoding");
-    let path = dir.file("chorus.log.old", "", at(1_000));
-    std::fs::write(&path, b"\xff\n").unwrap();
+    let path = dir.path().join("chorus.log.old");
+    let mut old = File::create(&path).unwrap();
+    old.write_all(b"\xff\n").unwrap();
+    old.set_modified(at(1_000)).unwrap();
+    drop(old);
     dir.file("chorus.log.new", &record_lines(0..2_500), at(2_000));
+    assert_eq!(
+        file_names(&desktop_log_files(dir.path())),
+        ["chorus.log.old", "chorus.log.new"]
+    );
     let expected = std::fs::read_to_string(path).unwrap_err().to_string();
-    for limit in [Some(0), Some(1), None] {
+    for limit in [Some(1), None, Some(0)] {
         assert_eq!(read_desktop_logs(dir.path(), limit).unwrap_err(), expected);
     }
 }
