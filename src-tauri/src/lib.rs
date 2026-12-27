@@ -1,4 +1,6 @@
 // A Rust toolchain is required to compile and package the actual Tauri desktop build.
+use std::collections::VecDeque;
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
@@ -174,20 +176,74 @@ fn read_desktop_logs(
     log_dir: &Path,
     limit: Option<usize>,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut records = Vec::new();
+    let keep = limit.unwrap_or(500).min(2_000);
+    let mut records = VecDeque::with_capacity(keep);
     for path in desktop_log_files(log_dir) {
-        let content = std::fs::read_to_string(path).map_err(|error| error.to_string())?;
-        for line in content.lines() {
-            if let Ok(record) = serde_json::from_str::<serde_json::Value>(line) {
-                records.push(record);
+        append_desktop_log(&path, keep, &mut records).map_err(|error| error.to_string())?;
+    }
+    Ok(records.into())
+}
+
+// Bound even a file with no line breaks. Allow LF or CRLF in addition to the payload.
+const MAX_LOG_LINE_BYTES: usize = 1024 * 1024;
+const LOG_CHUNK_BYTES: usize = MAX_LOG_LINE_BYTES + 2;
+
+fn append_desktop_log(
+    path: &Path,
+    keep: usize,
+    records: &mut VecDeque<serde_json::Value>,
+) -> io::Result<()> {
+    let mut reader = BufReader::new(std::fs::File::open(path)?);
+    let mut buf = Vec::new();
+    let mut skipping = false;
+    loop {
+        let n = reader
+            .by_ref()
+            .take(LOG_CHUNK_BYTES as u64)
+            .read_until(b'\n', &mut buf)?;
+        if n == 0 && buf.is_empty() {
+            return Ok(());
+        }
+        let complete = buf.ends_with(b"\n") || n < LOG_CHUNK_BYTES;
+        let line = buf
+            .strip_suffix(b"\r\n")
+            .or_else(|| buf.strip_suffix(b"\n"))
+            .unwrap_or(&buf);
+        if !skipping && line.len() > MAX_LOG_LINE_BYTES {
+            eprintln!(
+                "Skipping log line over {MAX_LOG_LINE_BYTES} bytes in {}",
+                path.display()
+            );
+            skipping = true;
+        }
+        // Validate the entire stream, including discarded records and limit zero.
+        let text = match std::str::from_utf8(line) {
+            Ok(text) => text,
+            Err(error) if !complete && error.error_len().is_none() => {
+                // Carry just the unfinished UTF-8 character into the next chunk.
+                buf.drain(..error.valid_up_to());
+                continue;
+            }
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "stream did not contain valid UTF-8",
+                ))
+            }
+        };
+        if !skipping && keep > 0 {
+            if let Ok(record) = serde_json::from_str(text) {
+                if records.len() == keep {
+                    records.pop_front();
+                }
+                records.push_back(record);
             }
         }
+        if complete {
+            skipping = false;
+        }
+        buf.clear();
     }
-    let keep = limit.unwrap_or(500).min(2_000);
-    if records.len() > keep {
-        records.drain(0..records.len() - keep);
-    }
-    Ok(records)
 }
 
 fn show_main_window(app: &tauri::AppHandle) {

@@ -267,6 +267,100 @@ fn record_numbers(records: &[serde_json::Value]) -> Vec<u64> {
 }
 
 #[test]
+fn read_logs_large_file_keeps_only_the_requested_tail() {
+    let dir = TempDir::new("large");
+    let path = dir.path().join("chorus.log");
+    let message = "日志".repeat(32);
+    {
+        let mut file = std::io::BufWriter::new(File::create(&path).unwrap());
+        for n in 0..50_000 {
+            writeln!(file, r#"{{"n":{n},"message":"{message}"}}"#).unwrap();
+        }
+        file.flush().unwrap();
+    }
+
+    let records = read_desktop_logs(dir.path(), None).unwrap();
+    assert_eq!(records.len(), 500);
+    for (n, record) in (49_500..50_000).zip(&records) {
+        assert_eq!(record, &serde_json::json!({"n": n, "message": message}));
+    }
+    // Draining a full-file Vec retains the allocation for all 50,000 values.
+    eprintln!(
+        "{} file bytes, {} returned slots of {} bytes",
+        path.metadata().unwrap().len(),
+        records.capacity(),
+        std::mem::size_of::<serde_json::Value>()
+    );
+    assert!(records.capacity() <= 2 * records.len());
+}
+
+#[test]
+fn read_logs_matches_full_file_reference_for_mixed_records() {
+    let dir = TempDir::new("reference");
+    let old = format!(
+        "{}\n{{\"long\":\"{}\"}}\r\n",
+        record_lines(0..2_500),
+        "中文".repeat(8_000)
+    );
+    let new = "bad json\ntrue\r\n[1,2]\n\nnull\n{\"s\":\"a\\nb\"}\n42";
+    dir.file("chorus.log.old", &old, at(1_000));
+    dir.file("chorus.log.new", new, at(2_000));
+    let all: Vec<_> = old
+        .lines()
+        .chain(new.lines())
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .collect();
+    for limit in [None, Some(0), Some(1), Some(6), Some(500), Some(usize::MAX)] {
+        let keep = limit.unwrap_or(500).min(2_000);
+        assert_eq!(
+            read_desktop_logs(dir.path(), limit).unwrap(),
+            &all[all.len().saturating_sub(keep)..],
+            "limit {limit:?}"
+        );
+    }
+}
+
+#[test]
+fn read_logs_skips_oversized_lines_whole_and_checks_their_utf8() {
+    let dir = TempDir::new("long-lines");
+    let max = MAX_LOG_LINE_BYTES;
+    let boundary = format!("\"{}\"", "x".repeat(max - 2));
+    // A multi-byte character straddles the read boundary in a valid but
+    // oversized JSON string. A later oversized line ends in valid JSON.
+    let huge = format!("\"{}中{}\"", "x".repeat(max), "y".repeat(max));
+    let content = format!("{boundary}\r\n{huge}\n{}42\ntrue", " ".repeat(max + 2));
+    let path = dir.file("chorus.log", &content, at(1_000));
+    let expected = vec![serde_json::Value::String("x".repeat(max - 2)), true.into()];
+    let records = read_desktop_logs(dir.path(), Some(2)).unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(
+        records == expected,
+        "only complete, in-budget records should count"
+    );
+
+    let mut invalid = huge.into_bytes();
+    invalid[max + 5] = 0xff;
+    std::fs::write(&path, &invalid).unwrap();
+    assert!(read_desktop_logs(dir.path(), Some(0)).is_err());
+
+    // An unfinished character at EOF must not be lost with the oversized line.
+    std::fs::write(&path, &invalid[..max + 2]).unwrap();
+    assert!(read_desktop_logs(dir.path(), None).is_err());
+}
+
+#[test]
+fn read_logs_checks_utf8_even_outside_the_requested_tail() {
+    let dir = TempDir::new("old-encoding");
+    let path = dir.file("chorus.log.old", "", at(1_000));
+    std::fs::write(&path, b"\xff\n").unwrap();
+    dir.file("chorus.log.new", &record_lines(0..2_500), at(2_000));
+    let expected = std::fs::read_to_string(path).unwrap_err().to_string();
+    for limit in [Some(0), Some(1), None] {
+        assert_eq!(read_desktop_logs(dir.path(), limit).unwrap_err(), expected);
+    }
+}
+
+#[test]
 fn read_logs_concatenates_files_oldest_first_and_skips_non_json_lines() {
     let dir = TempDir::new("read");
     dir.file("chorus.log.new", "{\"n\":3}\n", at(2_000));
