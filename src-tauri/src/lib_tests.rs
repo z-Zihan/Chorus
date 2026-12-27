@@ -520,6 +520,51 @@ mod sidecar {
     }
 
     #[test]
+    fn self_signalled_exit_is_reaped_before_repeated_cleanup() {
+        let app = mock_app();
+        let (sidecar, pid) = spawn(&app, "sh", &["-c", r#"read -r line && kill -TERM "$$""#]);
+        assert!(is_alive(pid));
+        sidecar
+            .child
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .write(b"go\n")
+            .unwrap();
+
+        assert!(wait_until(EXIT_TIMEOUT, || !holds_child(&sidecar)));
+        assert!(!is_alive(pid));
+        sidecar.kill();
+        sidecar.kill();
+        assert!(!holds_child(&sidecar));
+        drop(sidecar);
+        assert!(!is_alive(pid));
+    }
+
+    #[test]
+    fn shell_kill_consumes_the_handle_and_succeeds_after_termination() {
+        let app = mock_app();
+        let (mut events, child) = app
+            .shell()
+            .command("sh")
+            .args(["-c", "exit 23"])
+            .spawn()
+            .unwrap();
+        let pid = child.pid();
+        assert!(wait_until(EXIT_TIMEOUT, || matches!(
+            events.try_recv(),
+            Ok(CommandEvent::Terminated(status)) if status.code == Some(23)
+        )));
+        assert!(!is_alive(pid));
+
+        // Even a late kill succeeds. The plugin takes ownership and its error
+        // type does not return a child that NodeSidecar could put back.
+        let kill: fn(CommandChild) -> Result<(), tauri_plugin_shell::Error> = CommandChild::kill;
+        kill(child).unwrap();
+    }
+
+    #[test]
     fn child_exiting_on_its_own_clears_the_handle() {
         let app = mock_app();
         let (sidecar, _pid) = spawn(&app, "sh", &["-c", "exit 0"]);
