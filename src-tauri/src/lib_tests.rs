@@ -75,6 +75,61 @@ fn log_files_missing_dir_yields_nothing() {
 }
 
 #[test]
+fn log_io_errors_reach_stderr_and_allow_other_files_to_proceed() {
+    // Retention runs before the tracing subscriber is installed. Capture real
+    // stderr without changing other tests' global writers or permissions.
+    const CHILD: &str = "CHORUS_TEST_LOG_STDERR";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                std::thread::current().name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        for expected in [
+            "missing-log-directory",
+            "broken entry",
+            "chorus.log.swapped",
+            "chorus.log.gone",
+        ] {
+            assert!(stderr.contains(expected), "missing {expected} in {stderr}");
+        }
+        return;
+    }
+
+    let dir = TempDir::new("io-errors");
+    let missing = dir.path().join("missing-log-directory");
+    assert!(read_desktop_logs(&missing, None).unwrap().is_empty());
+
+    let old = dir.file("chorus.log.old", &record_lines(0..1), at(1_000));
+    let bad_entry = Err(io::Error::other("broken entry"));
+    let entries = std::iter::once(bad_entry).chain(std::fs::read_dir(dir.path()).unwrap());
+    assert_eq!(
+        sorted_desktop_logs(dir.path(), entries).as_slice(),
+        std::slice::from_ref(&old)
+    );
+
+    let gone = dir.path().join("chorus.log.gone");
+    let new = dir.file("chorus.log.new", &record_lines(1..2), at(2_000));
+    let records = read_desktop_log_files(vec![old.clone(), gone, new], Some(2)).unwrap();
+    assert_eq!(record_numbers(&records), [0, 1]);
+
+    // Simulate a file replaced by a directory between listing and deletion.
+    // This also fails when the tests run with elevated permissions.
+    let swapped = dir.path().join("chorus.log.swapped");
+    std::fs::create_dir(&swapped).unwrap();
+    let cutoff = SystemTime::now() + Duration::from_secs(60);
+    remove_desktop_logs_before(vec![swapped.clone(), old.clone()], cutoff);
+    assert!(swapped.is_dir());
+    assert!(!old.exists());
+}
+
+#[test]
 fn log_files_only_match_chorus_log_prefix() {
     let dir = TempDir::new("filter");
     let now = SystemTime::now();
@@ -264,6 +319,107 @@ fn record_lines(range: std::ops::Range<usize>) -> String {
 
 fn record_numbers(records: &[serde_json::Value]) -> Vec<u64> {
     records.iter().map(|r| r["n"].as_u64().unwrap()).collect()
+}
+
+#[test]
+fn read_logs_large_file_keeps_only_the_requested_tail() {
+    let dir = TempDir::new("large");
+    let path = dir.path().join("chorus.log");
+    let message = "日志".repeat(32);
+    {
+        let mut file = std::io::BufWriter::new(File::create(&path).unwrap());
+        for n in 0..50_000 {
+            writeln!(file, r#"{{"n":{n},"message":"{message}"}}"#).unwrap();
+        }
+        file.flush().unwrap();
+    }
+
+    let records = read_desktop_logs(dir.path(), None).unwrap();
+    assert_eq!(records.len(), 500);
+    for (n, record) in (49_500..50_000).zip(&records) {
+        assert_eq!(record, &serde_json::json!({"n": n, "message": message}));
+    }
+    // Draining a full-file Vec retains the allocation for all 50,000 values.
+    eprintln!(
+        "{} file bytes, {} returned slots of {} bytes",
+        path.metadata().unwrap().len(),
+        records.capacity(),
+        std::mem::size_of::<serde_json::Value>()
+    );
+    assert!(records.capacity() <= 2 * records.len());
+}
+
+#[test]
+fn read_logs_matches_full_file_reference_for_mixed_records() {
+    let dir = TempDir::new("reference");
+    let old = format!(
+        "{}\n{{\"long\":\"{}\"}}\r\n",
+        record_lines(0..2_500),
+        "中文".repeat(8_000)
+    );
+    let new = "bad json\ntrue\r\n[1,2]\n\nnull\n{\"s\":\"a\\nb\"}\n42";
+    dir.file("chorus.log.old", &old, at(1_000));
+    dir.file("chorus.log.new", new, at(2_000));
+    let all: Vec<_> = old
+        .lines()
+        .chain(new.lines())
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .collect();
+    for limit in [None, Some(0), Some(1), Some(6), Some(500), Some(usize::MAX)] {
+        let keep = limit.unwrap_or(500).min(2_000);
+        assert_eq!(
+            read_desktop_logs(dir.path(), limit).unwrap(),
+            &all[all.len().saturating_sub(keep)..],
+            "limit {limit:?}"
+        );
+    }
+}
+
+#[test]
+fn read_logs_skips_oversized_lines_whole_and_checks_their_utf8() {
+    let dir = TempDir::new("long-lines");
+    let max = MAX_LOG_LINE_BYTES;
+    let boundary = format!("\"{}\"", "x".repeat(max - 2));
+    // A multi-byte character straddles the read boundary in a valid but
+    // oversized JSON string. A later oversized line ends in valid JSON.
+    let huge = format!("\"{}中{}\"", "x".repeat(max), "y".repeat(max));
+    let content = format!("{boundary}\r\n{huge}\n{}42\ntrue", " ".repeat(max + 2));
+    let path = dir.file("chorus.log", &content, at(1_000));
+    let expected = vec![serde_json::Value::String("x".repeat(max - 2)), true.into()];
+    let records = read_desktop_logs(dir.path(), Some(2)).unwrap();
+    assert_eq!(records.len(), 2);
+    assert!(
+        records == expected,
+        "only complete, in-budget records should count"
+    );
+
+    let mut invalid = huge.into_bytes();
+    invalid[max + 5] = 0xff;
+    std::fs::write(&path, &invalid).unwrap();
+    assert!(read_desktop_logs(dir.path(), Some(0)).is_err());
+
+    // An unfinished character at EOF must not be lost with the oversized line.
+    std::fs::write(&path, &invalid[..max + 2]).unwrap();
+    assert!(read_desktop_logs(dir.path(), None).is_err());
+}
+
+#[test]
+fn read_logs_checks_utf8_even_outside_the_requested_tail() {
+    let dir = TempDir::new("old-encoding");
+    let path = dir.path().join("chorus.log.old");
+    let mut old = File::create(&path).unwrap();
+    old.write_all(b"\xff\n").unwrap();
+    old.set_modified(at(1_000)).unwrap();
+    drop(old);
+    dir.file("chorus.log.new", &record_lines(0..2_500), at(2_000));
+    assert_eq!(
+        file_names(&desktop_log_files(dir.path())),
+        ["chorus.log.old", "chorus.log.new"]
+    );
+    let expected = std::fs::read_to_string(path).unwrap_err().to_string();
+    for limit in [Some(1), None, Some(0)] {
+        assert_eq!(read_desktop_logs(dir.path(), limit).unwrap_err(), expected);
+    }
 }
 
 #[test]
@@ -517,6 +673,51 @@ mod sidecar {
 
         assert!(wait_until(EXIT_TIMEOUT, || !holds_child(&sidecar) && !is_alive(pid)));
         sidecar.kill();
+    }
+
+    #[test]
+    fn self_signalled_exit_is_reaped_before_repeated_cleanup() {
+        let app = mock_app();
+        let (sidecar, pid) = spawn(&app, "sh", &["-c", r#"read -r line && kill -TERM "$$""#]);
+        assert!(is_alive(pid));
+        sidecar
+            .child
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .write(b"go\n")
+            .unwrap();
+
+        assert!(wait_until(EXIT_TIMEOUT, || !holds_child(&sidecar)));
+        assert!(!is_alive(pid));
+        sidecar.kill();
+        sidecar.kill();
+        assert!(!holds_child(&sidecar));
+        drop(sidecar);
+        assert!(!is_alive(pid));
+    }
+
+    #[test]
+    fn shell_kill_consumes_the_handle_and_succeeds_after_termination() {
+        let app = mock_app();
+        let (mut events, child) = app
+            .shell()
+            .command("sh")
+            .args(["-c", "exit 23"])
+            .spawn()
+            .unwrap();
+        let pid = child.pid();
+        assert!(wait_until(EXIT_TIMEOUT, || matches!(
+            events.try_recv(),
+            Ok(CommandEvent::Terminated(status)) if status.code == Some(23)
+        )));
+        assert!(!is_alive(pid));
+
+        // Even a late kill succeeds. The plugin takes ownership and its error
+        // type does not return a child that NodeSidecar could put back.
+        let kill: fn(CommandChild) -> Result<(), tauri_plugin_shell::Error> = CommandChild::kill;
+        kill(child).unwrap();
     }
 
     #[test]
