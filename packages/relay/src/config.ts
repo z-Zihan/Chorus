@@ -7,6 +7,26 @@ export function positiveInteger(value: string | undefined, fallback: number): nu
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+/** Aligned with Fastify's default HTTP bodyLimit, so both transports share one bound. */
+export const DEFAULT_WS_MAX_PAYLOAD = 1_024 * 1_024;
+/** Headroom above one envelope for the `{"type":"message","envelope":…}` wrapper. */
+export const WS_FRAME_OVERHEAD = 64 * 1_024;
+
+/**
+ * Largest inbound WebSocket frame `ws` will buffer before closing with 1009.
+ * Hubs send at most one envelope per frame, so the default never drops below
+ * the configured envelope limit plus wrapper headroom.
+ */
+export function resolveWebSocketMaxPayload(
+  value: string | undefined,
+  maxMessageSize: number,
+): number {
+  return positiveInteger(
+    value,
+    Math.max(DEFAULT_WS_MAX_PAYLOAD, maxMessageSize + WS_FRAME_OVERHEAD),
+  );
+}
+
 export interface RelaySecurityConfig {
   host: string;
   jwtSecret: string;

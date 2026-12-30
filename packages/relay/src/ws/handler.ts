@@ -6,6 +6,7 @@ import type {
   TransportStatusUpdate,
 } from "@chorus/shared";
 import { HEARTBEAT_INTERVAL_MS } from "@chorus/shared";
+import type { WebsocketPluginOptions } from "@fastify/websocket";
 import type { FastifyInstance } from "fastify";
 import { verifyHubToken, verifyTransportReceipt } from "../auth.js";
 import type { HubRegistry } from "../hub-registry.js";
@@ -24,6 +25,8 @@ interface WebSocketDependencies {
   messageRouter: MessageRouter;
   jwtSecret: string;
   maxMessagesPerMinute?: number;
+  /** The `maxPayload` given to the WebSocket server; only used for logging. */
+  wsMaxPayload?: number;
 }
 
 const DEFAULT_MAX_MESSAGES_PER_MINUTE = 60;
@@ -37,6 +40,30 @@ const OFFLINE_ENVELOPES_PER_FRAME = 50;
 interface RateWindow {
   startedAt: number;
   count: number;
+}
+
+const MAX_PAYLOAD_ERROR_CODE = "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH";
+
+function isMaxPayloadError(error: Error): boolean {
+  return (error as { code?: unknown }).code === MAX_PAYLOAD_ERROR_CODE;
+}
+
+/**
+ * Options for registering `@fastify/websocket`. Inbound frames above `maxPayload` are rejected
+ * by `ws` from the frame header, before the payload is buffered, even on connections that have
+ * not registered yet. `ws` then sends a 1009 close frame; the plugin's default error handler
+ * would terminate the socket before that frame reaches the peer, so oversized-frame errors are
+ * left to `ws` to finish the closing handshake (the route handler logs them).
+ */
+export function webSocketPluginOptions(maxPayload: number): WebsocketPluginOptions {
+  return {
+    options: { maxPayload },
+    errorHandler(error, socket, request) {
+      if (isMaxPayloadError(error)) return;
+      request.log.error(error);
+      socket.terminate();
+    },
+  };
 }
 
 function parseMessage(data: { toString(): string }): RelayClientMessage | null {
@@ -374,7 +401,14 @@ export function registerWebSocket(app: FastifyInstance, dependencies: WebSocketD
 
     socket.on("close", disconnect);
     socket.on("error", (error) => {
-      app.log.warn({ err: error, hubId }, "Relay WebSocket error");
+      if (isMaxPayloadError(error)) {
+        app.log.warn(
+          { hubId, maxPayload: dependencies.wsMaxPayload },
+          "Relay WebSocket frame exceeds maxPayload",
+        );
+      } else {
+        app.log.warn({ err: error, hubId }, "Relay WebSocket error");
+      }
       disconnect();
     });
   });

@@ -14,8 +14,12 @@ import { RoomManager } from "./room-manager.js";
 import { DEFAULT_MAX_MEMBERS_PER_ROOM, DEFAULT_MAX_ROOMS_PER_HUB } from "./room-manager.js";
 import { RoomCasStore } from "./room-cas.js";
 import { logger } from "./utils/logger.js";
-import { registerWebSocket } from "./ws/handler.js";
-import { positiveInteger, resolveRelaySecurityConfig } from "./config.js";
+import { registerWebSocket, webSocketPluginOptions } from "./ws/handler.js";
+import {
+  positiveInteger,
+  resolveRelaySecurityConfig,
+  resolveWebSocketMaxPayload,
+} from "./config.js";
 import { DEFAULT_MAX_MESSAGE_SIZE, DEFAULT_MAX_MESSAGES_PER_HUB } from "./offline-store.js";
 import { DEFAULT_TOKEN_TTL_SECONDS } from "./auth.js";
 
@@ -35,6 +39,7 @@ async function main(): Promise<void> {
     process.env.RELAY_MAX_MESSAGE_SIZE,
     DEFAULT_MAX_MESSAGE_SIZE,
   );
+  const wsMaxPayload = resolveWebSocketMaxPayload(process.env.RELAY_MAX_WS_PAYLOAD, maxMessageSize);
   const maxMessagesPerHub = positiveInteger(
     process.env.RELAY_MAX_MESSAGES_PER_HUB,
     DEFAULT_MAX_MESSAGES_PER_HUB,
@@ -78,9 +83,9 @@ async function main(): Promise<void> {
   const app = Fastify({ loggerInstance: logger as FastifyBaseLogger });
 
   await app.register(cors, { origin: corsOrigins.length > 0 ? corsOrigins : false });
-  // Cap WS frames well above the largest legal frame (batched offline messages)
-  // so unauthenticated connections cannot buffer ~100MB payloads pre-auth.
-  await app.register(websocket, { options: { maxPayload: 32 * 1_024 * 1_024 } });
+  // Hubs send one envelope per frame; the server-to-hub offline batches are outbound and not
+  // subject to maxPayload. Oversized frames (even before registration) close with 1009.
+  await app.register(websocket, webSocketPluginOptions(wsMaxPayload));
   registerRoutes(app, {
     registry,
     roomManager,
@@ -99,6 +104,7 @@ async function main(): Promise<void> {
     messageRouter,
     jwtSecret,
     maxMessagesPerMinute,
+    wsMaxPayload,
   });
 
   offlineStore.cleanupExpired();

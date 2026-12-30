@@ -14,15 +14,17 @@ import Fastify from "fastify";
 import WebSocket from "ws";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createHubToken } from "../auth.js";
+import { resolveWebSocketMaxPayload } from "../config.js";
 import { createDatabase, type DatabaseContext } from "../db/index.js";
 import { HubRegistry } from "../hub-registry.js";
 import { MessageRouter } from "../message-router.js";
-import { OfflineStore } from "../offline-store.js";
+import { DEFAULT_MAX_MESSAGE_SIZE, OfflineStore } from "../offline-store.js";
 import { RoomCasStore } from "../room-cas.js";
 import { RoomManager } from "../room-manager.js";
-import { registerWebSocket } from "./handler.js";
+import { registerWebSocket, webSocketPluginOptions } from "./handler.js";
 
 const JWT_SECRET = "relay-websocket-test-secret";
+const WS_MAX_PAYLOAD = resolveWebSocketMaxPayload(undefined, DEFAULT_MAX_MESSAGE_SIZE);
 
 interface TestIdentity {
   hubId: string;
@@ -68,7 +70,7 @@ describe("Relay transport receipt protocol", () => {
     offlineStore = new OfflineStore(database);
     roomManager = new RoomManager(database);
     app = Fastify({ logger: false });
-    await app.register(websocket);
+    await app.register(websocket, webSocketPluginOptions(WS_MAX_PAYLOAD));
     registerWebSocket(app, {
       registry,
       offlineStore,
@@ -76,6 +78,7 @@ describe("Relay transport receipt protocol", () => {
       roomCasStore: new RoomCasStore(database),
       messageRouter: new MessageRouter(roomManager),
       jwtSecret: JWT_SECRET,
+      wsMaxPayload: WS_MAX_PAYLOAD,
     });
     await app.listen({ host: "127.0.0.1", port: 0 });
   });
@@ -336,6 +339,62 @@ describe("Relay transport receipt protocol", () => {
     // The relay process survives and still serves a well-formed registration.
     const recovered = await connect(hub.hubId);
     expect(recovered.socket.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it("closes an oversized pre-registration frame with 1009 and keeps serving", async () => {
+    registry.register("hub", "hub", "Hub");
+    const socket = openSocket();
+    await once(socket, "open");
+    const closed = once(socket, "close");
+    // Well-formed JSON so that, without a frame limit, the relay would buffer and parse it.
+    const padding = "x".repeat(WS_MAX_PAYLOAD);
+    socket.send(JSON.stringify({ type: "register", hubId: "hub", token: padding }));
+    const [code] = await closed;
+    expect(code).toBe(1009);
+
+    const recovered = await connect("hub");
+    recovered.socket.send(JSON.stringify({ type: "ping" }));
+    await recovered.next((message) => message.type === "pong");
+  });
+
+  it("closes an oversized frame from a registered hub with 1009 and logs it", async () => {
+    const warn = vi.spyOn(app.log, "warn");
+    for (const id of ["sender", "watcher"]) registry.register(id, id, id);
+    const watcher = await connect("watcher");
+    const { socket } = await connect("sender");
+    const closed = once(socket, "close");
+    const envelope = directEnvelope("sender", "watcher", "too-large");
+    envelope.ciphertext = "x".repeat(WS_MAX_PAYLOAD);
+    socket.send(JSON.stringify({ type: "message", envelope }));
+    const [code] = await closed;
+    expect(code).toBe(1009);
+    await watcher.next(
+      (message) =>
+        message.type === "presence" && message.hubId === "sender" && message.status === "offline",
+    );
+    expect(offlineStore.getForHub("watcher")).toEqual([]);
+    expect(warn).toHaveBeenCalledWith(
+      expect.objectContaining({ hubId: "sender", maxPayload: WS_MAX_PAYLOAD }),
+      "Relay WebSocket frame exceeds maxPayload",
+    );
+  });
+
+  it("still relays an envelope near the maximum offline message size", async () => {
+    for (const id of ["sender", "recipient"]) registry.register(id, id, id);
+    const { socket, next } = await connect("sender");
+    const envelope = directEnvelope("sender", "recipient", "max-size");
+    const baseSize = Buffer.byteLength(JSON.stringify(envelope), "utf8");
+    // Leave room for the relayTimestamp the router adds before storing.
+    envelope.ciphertext += "x".repeat(offlineStore.maxMessageSize - baseSize - 64);
+
+    socket.send(JSON.stringify({ type: "message", envelope }));
+    expect(await next((message) => message.type === "transport_status")).toMatchObject({
+      messageId: "max-size",
+      status: "queued",
+    });
+    expect(offlineStore.getForHub("recipient")).toEqual([
+      { ...envelope, relayTimestamp: expect.any(Number) },
+    ]);
   });
 
   async function connect(hubId: string): Promise<{
