@@ -79,6 +79,26 @@ describe("Relay lifecycle", () => {
   );
 
   it.each([
+    // Default: aligned with Fastify's 1 MiB HTTP bodyLimit.
+    [undefined, undefined, 1_024 * 1_024],
+    ["2097152", undefined, 2 * 1_024 * 1_024],
+    ["junk", undefined, 1_024 * 1_024],
+    // A raised envelope limit must never be rejected by the frame limit.
+    [undefined, String(4 * 1_024 * 1_024), 4 * 1_024 * 1_024 + 64 * 1_024],
+  ] as const)(
+    "caps WebSocket frames with RELAY_MAX_WS_PAYLOAD=%s and RELAY_MAX_MESSAGE_SIZE=%s",
+    async (wsPayload, messageSize, expected) => {
+      vi.stubEnv("RELAY_MAX_WS_PAYLOAD", wsPayload);
+      vi.stubEnv("RELAY_MAX_MESSAGE_SIZE", messageSize);
+      await start();
+      const options = app.register.mock.calls
+        .map(([, pluginOptions]) => pluginOptions as { options?: { maxPayload?: number } })
+        .find((pluginOptions) => pluginOptions?.options?.maxPayload !== undefined);
+      expect(options?.options?.maxPayload).toBe(expected);
+    },
+  );
+
+  it.each([
     ["127.0.0.1", "   "],
     ["::1", undefined],
     ["127.0.0.2", undefined],
