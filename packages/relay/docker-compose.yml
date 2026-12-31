@@ -15,6 +15,8 @@ services:
       RELAY_TOKEN_TTL_SECONDS: "86400"
       RELAY_OFFLINE_TTL_DAYS: "7"
       RELAY_MAX_HUBS: "1000"
+      # Empty uses the relay default of max(1 MiB, RELAY_MAX_MESSAGE_SIZE + 64 KiB).
+      RELAY_MAX_WS_PAYLOAD: ${RELAY_MAX_WS_PAYLOAD:-}
       RELAY_DB_PATH: /data/relay.db
       RELAY_LOG_LEVEL: info
       RELAY_CORS_ORIGINS: ${RELAY_CORS_ORIGINS:-}
