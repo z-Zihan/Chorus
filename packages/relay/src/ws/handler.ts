@@ -285,7 +285,9 @@ export function registerWebSocket(app: FastifyInstance, dependencies: WebSocketD
             socket.close(1008, "Envelope sender does not match registered hub");
             return;
           }
-          const messageSize = Buffer.byteLength(JSON.stringify(message.envelope), "utf8");
+          // Stamp once so the size check covers exactly what the router will store and send.
+          const forwarded = { ...message.envelope, relayTimestamp: Date.now() };
+          const messageSize = Buffer.byteLength(JSON.stringify(forwarded), "utf8");
           if (messageSize > offlineStore.maxMessageSize) {
             app.log.warn(
               { hubId, messageSize, maxMessageSize: offlineStore.maxMessageSize },
@@ -299,7 +301,7 @@ export function registerWebSocket(app: FastifyInstance, dependencies: WebSocketD
             socket.close(1008, "Message rate limit exceeded");
             return;
           }
-          const result = messageRouter.routeMessage(message.envelope, registry, offlineStore);
+          const result = messageRouter.routeMessage(forwarded, registry, offlineStore);
           if (result === "blocked") {
             notifyEnvelopeSender(registry, message.envelope, "failed", socket);
           } else {

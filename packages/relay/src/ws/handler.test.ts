@@ -379,22 +379,70 @@ describe("Relay transport receipt protocol", () => {
     );
   });
 
-  it("still relays an envelope near the maximum offline message size", async () => {
-    for (const id of ["sender", "recipient"]) registry.register(id, id, id);
-    const { socket, next } = await connect("sender");
-    const envelope = directEnvelope("sender", "recipient", "max-size");
-    const baseSize = Buffer.byteLength(JSON.stringify(envelope), "utf8");
-    // Leave room for the relayTimestamp the router adds before storing.
-    envelope.ciphertext += "x".repeat(offlineStore.maxMessageSize - baseSize - 64);
+  describe("envelope size limit", () => {
+    const relayTimestamp = 1_800_000_000_000;
+    const timestampBytes = Buffer.byteLength(`,"relayTimestamp":${relayTimestamp}`, "utf8");
 
-    socket.send(JSON.stringify({ type: "message", envelope }));
-    expect(await next((message) => message.type === "transport_status")).toMatchObject({
-      messageId: "max-size",
-      status: "queued",
+    beforeEach(() => {
+      vi.useFakeTimers({ now: relayTimestamp, toFake: ["Date"] });
+      for (const id of ["sender", "recipient"]) registry.register(id, id, id);
     });
-    expect(offlineStore.getForHub("recipient")).toEqual([
-      { ...envelope, relayTimestamp: expect.any(Number) },
-    ]);
+
+    function sizedEnvelope(size: number): HubEnvelope {
+      const envelope = directEnvelope("sender", "recipient", "边界");
+      const baseSize = Buffer.byteLength(JSON.stringify(envelope), "utf8");
+      envelope.ciphertext += "x".repeat(size - baseSize);
+      return envelope;
+    }
+
+    it.each([64, 32, timestampBytes])(
+      "queues an envelope %i bytes below the limit before stamping",
+      async (spare) => {
+        const { socket, next } = await connect("sender");
+        const envelope = sizedEnvelope(offlineStore.maxMessageSize - spare);
+
+        socket.send(JSON.stringify({ type: "message", envelope }));
+        expect(await next((message) => message.type === "transport_status")).toMatchObject({
+          messageId: envelope.id,
+          status: "queued",
+        });
+        const stored = offlineStore.getForHub("recipient");
+        expect(stored).toEqual([{ ...envelope, relayTimestamp }]);
+        expect(Buffer.byteLength(JSON.stringify(stored[0]), "utf8")).toBe(
+          offlineStore.maxMessageSize - spare + timestampBytes,
+        );
+      },
+    );
+
+    it.each([timestampBytes - 1, 0])(
+      "closes with 1009 when only %i bytes are left for the relay timestamp",
+      async (spare) => {
+        const { socket, next } = await connect("sender");
+        await next((message) => message.type === "presence");
+        const envelope = sizedEnvelope(offlineStore.maxMessageSize - spare);
+
+        socket.send(JSON.stringify({ type: "message", envelope }));
+        const [code, reason] = await Promise.race([once(socket, "close"), once(socket, "message")]);
+        expect(code).toBe(1009);
+        expect(reason.toString()).toBe("Message too large");
+        expect(offlineStore.getForHub("recipient")).toEqual([]);
+      },
+    );
+
+    it("replaces a supplied relay timestamp before sizing and forwarding the envelope", async () => {
+      const sender = await connect("sender");
+      const recipient = await connect("recipient");
+      const envelope = sizedEnvelope(offlineStore.maxMessageSize - timestampBytes);
+      envelope.relayTimestamp = 1;
+
+      sender.socket.send(JSON.stringify({ type: "message", envelope }));
+      const forwarded = { ...envelope, relayTimestamp };
+      expect(await recipient.next((message) => message.type === "message")).toEqual({
+        type: "message",
+        envelope: forwarded,
+      });
+      expect(offlineStore.getForHub("recipient")).toEqual([forwarded]);
+    });
   });
 
   async function connect(hubId: string): Promise<{

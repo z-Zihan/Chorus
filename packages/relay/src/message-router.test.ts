@@ -70,7 +70,7 @@ describe("MessageRouter", () => {
   });
 
   function route(message: HubEnvelope) {
-    return router.routeMessage(message, registry, offlineStore);
+    return router.routeMessage({ ...message, relayTimestamp: 2_000 }, registry, offlineStore);
   }
 
   describe("direct messages", () => {
@@ -85,7 +85,7 @@ describe("MessageRouter", () => {
       const [payload] = socket.sent;
       expect(payload).toMatchObject({ type: "message", envelope: message });
       const forwarded = payload?.type === "message" ? payload.envelope : undefined;
-      expect(forwarded?.relayTimestamp).toBeGreaterThan(message.timestamp);
+      expect(forwarded?.relayTimestamp).toBe(2_000);
       expect(offlineStore.getEnvelope(message.id, "hub-b")).toMatchObject({
         ...message,
         relayTimestamp: forwarded?.relayTimestamp,
