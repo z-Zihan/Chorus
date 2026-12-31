@@ -8,11 +8,10 @@ export class MessageRouter {
   constructor(private readonly roomManager: RoomManager) {}
 
   routeMessage(
-    envelope: HubEnvelope,
+    forwarded: HubEnvelope & { relayTimestamp: number },
     registry: HubRegistry,
     offlineStore: OfflineStore,
   ): "delivered" | "queued" | "blocked" {
-    const forwarded: HubEnvelope = { ...envelope, relayTimestamp: Date.now() };
     const payload: RelayServerMessage = { type: "message", envelope: forwarded };
 
     if (forwarded.to.startsWith("room:")) {

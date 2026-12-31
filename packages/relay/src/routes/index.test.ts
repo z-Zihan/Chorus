@@ -447,6 +447,7 @@ describe("Relay HTTP authorization and Room invitations", () => {
           to: `room:${room.id}`,
           type: "group",
           timestamp: Date.now(),
+          relayTimestamp: Date.now(),
           nonce: "nonce",
           ciphertext: "ciphertext",
           signature: "signature",
