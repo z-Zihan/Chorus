@@ -262,6 +262,80 @@ describe("Relay transport receipt protocol", () => {
     await next((message) => message.type === "pong");
   });
 
+  describe("control frame rate limit", () => {
+    const limit = 60 * 20;
+    const ping = JSON.stringify({ type: "ping" });
+    const block = JSON.stringify({ type: "contact_block", blockedHubId: "peer" });
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["Date"] });
+      registry.register("hub", "hub", "Hub");
+      registry.register("peer", "peer", "Peer");
+    });
+
+    async function expectRateLimit(socket: WebSocket, frame: string) {
+      const warn = vi.spyOn(app.log, "warn");
+      const result = Promise.race([once(socket, "close"), once(socket, "message")]);
+      socket.send(frame);
+      const [code, reason] = await result;
+      expect(code).toBe(1008);
+      expect(reason.toString()).toBe("Relay message rate limit exceeded");
+      expect(warn).toHaveBeenCalledExactlyOnceWith(
+        { hubId: "hub", maxControlFramesPerMinute: limit },
+        "Relay message rate limit exceeded",
+      );
+    }
+
+    it("closes instead of replying to the first excess ping and leaves envelopes independent", async () => {
+      const { socket, next } = await connect("hub");
+      for (let i = 0; i < limit; i++) socket.send(ping);
+      for (let i = 0; i < limit; i++) await next((message) => message.type === "pong");
+
+      const envelope = directEnvelope("hub", "peer", "at-limit");
+      socket.send(JSON.stringify({ type: "message", envelope }));
+      expect(await next((message) => message.type === "transport_status")).toMatchObject({
+        messageId: envelope.id,
+        status: "queued",
+      });
+      await expectRateLimit(socket, ping);
+    });
+
+    it("counts pings and contact blocks against the same budget", async () => {
+      const { socket, next } = await connect("hub");
+      for (let i = 0; i < limit - 1; i++) socket.send(ping);
+      socket.send(block);
+      await next((message) => message.type === "contact_block_ack" && message.success);
+      await expectRateLimit(socket, block);
+    });
+
+    it("keeps the Hub's control limit across reconnects until exactly one minute", async () => {
+      const start = Date.now();
+      const { socket, next } = await connect("hub");
+      for (let i = 0; i < limit; i++) socket.send(block);
+      for (let i = 0; i < limit; i++) await next((message) => message.type === "contact_block_ack");
+
+      vi.setSystemTime(start + 59_999);
+      const replacement = await connect("hub");
+      await replacement.next((message) => message.type === "presence");
+      await expectRateLimit(replacement.socket, ping);
+
+      vi.setSystemTime(start + 60_000);
+      const recovered = await connect("hub");
+      recovered.socket.send(ping);
+      await recovered.next((message) => message.type === "pong");
+    });
+  });
+
+  it("rejects a ping before registration without replying", async () => {
+    const socket = openSocket();
+    await once(socket, "open");
+    const result = Promise.race([once(socket, "close"), once(socket, "message")]);
+    socket.send(JSON.stringify({ type: "ping" }));
+    const [code, reason] = await result;
+    expect(code).toBe(1008);
+    expect(reason.toString()).toBe("Invalid registration");
+  });
+
   it("closes an unregistered connection at ten seconds", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const socket = openSocket();
