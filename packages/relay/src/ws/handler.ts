@@ -31,9 +31,8 @@ interface WebSocketDependencies {
 
 const DEFAULT_MAX_MESSAGES_PER_MINUTE = 60;
 const RATE_LIMIT_WINDOW_MS = 60_000;
-// Control frames (receipts/room ops) legitimately burst during offline catch-up
-// (one transport_receipt per stored envelope), so they get a wider window than
-// envelopes while still capping signature-verification CPU per hub.
+// Control frames (including application pings) share a higher limit than envelopes
+// to allow bursts of transport_receipt frames during offline catch-up.
 const CONTROL_FRAME_LIMIT_MULTIPLIER = 20;
 const OFFLINE_ENVELOPES_PER_FRAME = 50;
 
@@ -165,6 +164,7 @@ export function registerWebSocket(app: FastifyInstance, dependencies: WebSocketD
   const { registry, offlineStore, roomManager, roomCasStore, messageRouter, jwtSecret } =
     dependencies;
   const maxMessagesPerMinute = dependencies.maxMessagesPerMinute ?? DEFAULT_MAX_MESSAGES_PER_MINUTE;
+  const maxControlFramesPerMinute = maxMessagesPerMinute * CONTROL_FRAME_LIMIT_MULTIPLIER;
   const rateWindows = new Map<string, RateWindow>();
   const controlRateWindows = new Map<string, RateWindow>();
 
@@ -268,17 +268,14 @@ export function registerWebSocket(app: FastifyInstance, dependencies: WebSocketD
       }
 
       try {
-        if (message.type !== "message" && message.type !== "ping") {
-          if (
-            exceedsRateLimit(
-              controlRateWindows,
-              hubId,
-              maxMessagesPerMinute * CONTROL_FRAME_LIMIT_MULTIPLIER,
-            )
-          ) {
-            socket.close(1008, "Relay message rate limit exceeded");
-            return;
-          }
+        if (
+          message.type !== "message" &&
+          exceedsRateLimit(controlRateWindows, hubId, maxControlFramesPerMinute)
+        ) {
+          const reason = "Relay message rate limit exceeded";
+          app.log.warn({ hubId, maxControlFramesPerMinute }, reason);
+          socket.close(1008, reason);
+          return;
         }
         if (message.type === "message") {
           if (!validEnvelope(message.envelope) || message.envelope.from !== hubId) {
